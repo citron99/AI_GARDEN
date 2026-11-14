@@ -2,6 +2,7 @@ import hmac
 import json
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -85,6 +86,12 @@ async def webhook(
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(400, "Некорректное обновление Telegram") from exc
 
+    # SQLAlchemy и httpx здесь синхронные: обработка в отдельном потоке, чтобы
+    # медленный Telegram API или диск не останавливал весь event loop.
+    return await run_in_threadpool(_process_update, db, update_payload, update_id)
+
+
+def _process_update(db: Session, update_payload: dict, update_id: int) -> dict:
     existing = db.scalar(select(TelegramUpdate).where(TelegramUpdate.update_id == update_id))
     if existing:
         if existing.sent or not existing.response_text or existing.chat_id is None:

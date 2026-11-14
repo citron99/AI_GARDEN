@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.auth import get_admin_user
@@ -69,58 +69,76 @@ def admin_overview(
     _admin: User = Depends(get_admin_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    average_rating = db.scalar(select(func.avg(DiagnosisFeedback.rating)))
+    # Три запроса вместо восемнадцати: одиночные агрегаты объединены в один
+    # SELECT, статусы задач и AI-логи считаются группировкой.
+    jobs: dict[str, int] = {
+        status: count
+        for status, count in db.execute(
+            select(DiagnosisJob.status, func.count(DiagnosisJob.id)).group_by(DiagnosisJob.status)
+        ).all()
+    }
+    ai_success, ai_failed, input_tokens, output_tokens, estimated_cost = db.execute(
+        select(
+            func.coalesce(func.sum(case((AIRequestLog.success.is_(True), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((AIRequestLog.success.is_(False), 1), else_=0)), 0),
+            func.coalesce(func.sum(AIRequestLog.input_tokens), 0),
+            func.coalesce(func.sum(AIRequestLog.output_tokens), 0),
+            func.coalesce(func.sum(AIRequestLog.estimated_cost), 0),
+        )
+    ).one()
+    (
+        users,
+        gardens,
+        plants,
+        diagnoses,
+        average_rating,
+        partners,
+        active_products,
+        product_leads,
+        pending_partner_conversions,
+        confirmed_partner_conversions,
+        partner_invoices_issued_cents,
+    ) = db.execute(
+        select(
+            select(func.count(User.id)).scalar_subquery(),
+            select(func.count(Garden.id)).scalar_subquery(),
+            select(func.count(Plant.id)).scalar_subquery(),
+            select(func.count(Diagnosis.id)).scalar_subquery(),
+            select(func.avg(DiagnosisFeedback.rating)).scalar_subquery(),
+            select(func.count(Partner.id)).where(Partner.active.is_(True)).scalar_subquery(),
+            select(func.count(Product.id)).where(Product.active.is_(True)).scalar_subquery(),
+            select(func.count(ProductLead.id)).scalar_subquery(),
+            select(func.count(ProductLead.id))
+            .where(ProductLead.status == "conversion_claimed")
+            .scalar_subquery(),
+            select(func.count(ProductLead.id))
+            .where(ProductLead.status == "confirmed")
+            .scalar_subquery(),
+            select(func.coalesce(func.sum(PartnerInvoice.total_cents), 0))
+            .where(PartnerInvoice.status.in_(("issued", "paid")))
+            .scalar_subquery(),
+        )
+    ).one()
     return {
-        "users": db.scalar(select(func.count(User.id))) or 0,
-        "gardens": db.scalar(select(func.count(Garden.id))) or 0,
-        "plants": db.scalar(select(func.count(Plant.id))) or 0,
-        "diagnoses": db.scalar(select(func.count(Diagnosis.id))) or 0,
-        "jobs_queued": db.scalar(
-            select(func.count(DiagnosisJob.id)).where(DiagnosisJob.status == "queued")
-        )
-        or 0,
-        "jobs_running": db.scalar(
-            select(func.count(DiagnosisJob.id)).where(DiagnosisJob.status == "running")
-        )
-        or 0,
-        "jobs_failed": db.scalar(
-            select(func.count(DiagnosisJob.id)).where(DiagnosisJob.status == "failed")
-        )
-        or 0,
-        "ai_requests_successful": db.scalar(
-            select(func.count(AIRequestLog.id)).where(AIRequestLog.success.is_(True))
-        )
-        or 0,
-        "ai_requests_failed": db.scalar(
-            select(func.count(AIRequestLog.id)).where(AIRequestLog.success.is_(False))
-        )
-        or 0,
-        "input_tokens": db.scalar(select(func.coalesce(func.sum(AIRequestLog.input_tokens), 0)))
-        or 0,
-        "output_tokens": db.scalar(select(func.coalesce(func.sum(AIRequestLog.output_tokens), 0)))
-        or 0,
-        "estimated_cost": float(
-            db.scalar(select(func.coalesce(func.sum(AIRequestLog.estimated_cost), 0))) or 0
-        ),
+        "users": users or 0,
+        "gardens": gardens or 0,
+        "plants": plants or 0,
+        "diagnoses": diagnoses or 0,
+        "jobs_queued": jobs.get("queued", 0),
+        "jobs_running": jobs.get("running", 0),
+        "jobs_failed": jobs.get("failed", 0),
+        "ai_requests_successful": int(ai_success),
+        "ai_requests_failed": int(ai_failed),
+        "input_tokens": int(input_tokens),
+        "output_tokens": int(output_tokens),
+        "estimated_cost": float(estimated_cost),
         "average_feedback_rating": float(average_rating) if average_rating is not None else None,
-        "partners": db.scalar(select(func.count(Partner.id)).where(Partner.active.is_(True))) or 0,
-        "active_products": db.scalar(select(func.count(Product.id)).where(Product.active.is_(True)))
-        or 0,
-        "product_leads": db.scalar(select(func.count(ProductLead.id))) or 0,
-        "pending_partner_conversions": db.scalar(
-            select(func.count(ProductLead.id)).where(ProductLead.status == "conversion_claimed")
-        )
-        or 0,
-        "confirmed_partner_conversions": db.scalar(
-            select(func.count(ProductLead.id)).where(ProductLead.status == "confirmed")
-        )
-        or 0,
-        "partner_invoices_issued_cents": db.scalar(
-            select(func.coalesce(func.sum(PartnerInvoice.total_cents), 0)).where(
-                PartnerInvoice.status.in_(("issued", "paid"))
-            )
-        )
-        or 0,
+        "partners": partners or 0,
+        "active_products": active_products or 0,
+        "product_leads": product_leads or 0,
+        "pending_partner_conversions": pending_partner_conversions or 0,
+        "confirmed_partner_conversions": confirmed_partner_conversions or 0,
+        "partner_invoices_issued_cents": partner_invoices_issued_cents or 0,
     }
 
 

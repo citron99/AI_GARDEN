@@ -1,6 +1,8 @@
 import contextlib
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from app.config import settings
@@ -21,15 +23,31 @@ def _safe_local_path(key: str) -> Path:
     return path
 
 
-def _s3_client():
+@lru_cache(maxsize=4)
+def _cached_s3_client(
+    endpoint_url: str | None,
+    region_name: str,
+    access_key_id: str | None,
+    secret_access_key: str | None,
+) -> Any:
+    """Boto3-клиенты потокобезопасны: создаём один на конфигурацию."""
     import boto3
 
     return boto3.client(
         "s3",
-        endpoint_url=settings.s3_endpoint_url,
-        region_name=settings.s3_region,
-        aws_access_key_id=settings.s3_access_key_id,
-        aws_secret_access_key=settings.s3_secret_access_key,
+        endpoint_url=endpoint_url,
+        region_name=region_name,
+        aws_access_key_id=access_key_id,
+        aws_secret_access_key=secret_access_key,
+    )
+
+
+def _s3_client() -> Any:
+    return _cached_s3_client(
+        settings.s3_endpoint_url,
+        settings.s3_region,
+        settings.s3_access_key_id,
+        settings.s3_secret_access_key,
     )
 
 

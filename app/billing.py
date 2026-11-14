@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -118,12 +119,20 @@ async def stripe_webhook(
     raw_body = await request.body()
     if len(raw_body) > settings.stripe_webhook_max_bytes:
         raise HTTPException(413, "Webhook слишком большой")
+    # Синхронные БД- и HTTP-вызовы уводим из event loop: подпись проверяется
+    # и событие обрабатывается в рабочем потоке FastAPI.
     try:
-        event = verify_stripe_signature(raw_body, stripe_signature)
-        accepted = process_stripe_event(db, event)
+        accepted = await run_in_threadpool(_process_webhook, db, raw_body, stripe_signature)
     except BillingProviderError as exc:
         raise HTTPException(400, str(exc)) from exc
     except IntegrityError:
         db.rollback()
         accepted = False
     return {"received": True, "new_event": accepted}
+
+
+def _process_webhook(
+    db: Session, raw_body: bytes, stripe_signature: str | None
+) -> bool:
+    event = verify_stripe_signature(raw_body, stripe_signature)
+    return process_stripe_event(db, event)

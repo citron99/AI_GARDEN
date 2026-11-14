@@ -140,7 +140,11 @@ class GeminiMultimodalGateway:
         }
         url = f"{self._api_base}/v1beta/models/{self.model_name}:generateContent"
         try:
-            response = self._client.post(url, params={"key": self._api_key}, json=payload)
+            # Ключ в заголовке, а не в query string: URL с ключом попадает
+            # в логи прокси, CDN и APM-систем.
+            response = self._client.post(
+                url, headers={"x-goog-api-key": self._api_key}, json=payload
+            )
             response_ms = round((time.perf_counter() - started) * 1000)
             if response.status_code != 200:
                 classified = self._classify_status(response.status_code, local_request_id, response_ms)

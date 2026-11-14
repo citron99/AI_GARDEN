@@ -552,8 +552,8 @@ def test_gemini_provider_sends_images_context_and_whitelists_sources(tmp_path, m
                 "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 60},
             }
 
-    def fake_post(url, params=None, json=None):
-        captured.update(url=url, params=params, payload=json)
+    def fake_post(url, headers=None, json=None):
+        captured.update(url=url, headers=headers, payload=json)
         return FakeResponse()
 
     plant, photo, request = _gemini_fixture(tmp_path, monkeypatch)
@@ -561,7 +561,7 @@ def test_gemini_provider_sends_images_context_and_whitelists_sources(tmp_path, m
 
     analysis = gateway.analyze(plant, request, [photo], ["Поливаю каждый день"])
 
-    assert captured["params"] == {"key": "test-key"}
+    assert captured["headers"] == {"x-goog-api-key": "test-key"}
     assert captured["url"].endswith("/v1beta/models/gemini-test:generateContent")
     config = captured["payload"]["generationConfig"]
     assert config["responseMimeType"] == "application/json"
@@ -587,7 +587,7 @@ def test_gemini_provider_maps_safety_finish_reason_to_safe_result(tmp_path, monk
             return {"candidates": [{"content": {"parts": []}, "finishReason": "SAFETY"}]}
 
     plant, photo, request = _gemini_fixture(tmp_path, monkeypatch)
-    gateway = _gemini_gateway(lambda url, params=None, json=None: FakeResponse())
+    gateway = _gemini_gateway(lambda url, headers=None, json=None: FakeResponse())
 
     analysis = gateway.analyze(plant, request, [photo])
 
@@ -638,7 +638,7 @@ def test_gemini_provider_error_classification_has_distinct_http_statuses():
 def test_gemini_provider_maps_timeout_and_transport_errors(tmp_path, monkeypatch):
     plant, photo, request = _gemini_fixture(tmp_path, monkeypatch)
 
-    def timeout_post(url, params=None, json=None):
+    def timeout_post(url, headers=None, json=None):
         raise httpx.TimeoutException("timed out")
 
     gateway = _gemini_gateway(timeout_post)
@@ -650,7 +650,7 @@ def test_gemini_provider_maps_timeout_and_transport_errors(tmp_path, monkeypatch
     else:
         raise AssertionError("Timeout was not classified")
 
-    def transport_post(url, params=None, json=None):
+    def transport_post(url, headers=None, json=None):
         raise httpx.ConnectError("unreachable")
 
     gateway = _gemini_gateway(transport_post)

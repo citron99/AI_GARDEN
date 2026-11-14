@@ -1213,6 +1213,29 @@ def test_admin_overview_and_safe_operational_lists(client):
     assert client.get("/api/v1/admin/overview", headers=admin_headers).status_code == 403
 
 
+def test_admin_overview_uses_constant_number_of_queries(client):
+    from sqlalchemy import event
+
+    from app.admin_cli import set_admin
+    from app.database import engine
+
+    admin_headers = register(client, "overview-queries@example.com")
+    assert set_admin("overview-queries@example.com", True)
+    statements = []
+
+    def listener(conn, cursor, statement, parameters, context, executemany) -> None:
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        response = client.get("/api/v1/admin/overview", headers=admin_headers)
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+    assert response.status_code == 200
+    # Агрегаты объединены: overview не должен снова расползаться на N+1.
+    assert len(statements) <= 6
+
+
 def test_admin_manages_verified_semantic_knowledge(client):
     admin_headers = register(client, "knowledge-admin@example.com")
     from app.admin_cli import set_admin

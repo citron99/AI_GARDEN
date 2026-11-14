@@ -35,7 +35,7 @@ from app.database import Base, engine
 from app.main import app
 from app.services.alert_service import reset_alert_rate_limits
 from app.services.metrics_service import reset_metrics
-from app.services.rate_limit_service import reset_local_rate_limits
+from app.services.rate_limit_service import reset_local_rate_limits, reset_redis_clients
 
 # Криптостойкость хэширования в тестах не проверяется: рекомендованные параметры Argon2
 # дают ~0.5-1 с на хэш и растягивают прогон на несколько минут.
@@ -54,18 +54,35 @@ def _remove_sqlite_files() -> None:
 atexit.register(shutil.rmtree, test_root, True)
 
 
+def _reset_database() -> None:
+    """Очистить данные, не пересоздавая схему: DDL на каждый тест стоил
+    минуты прогона, DELETE в одной транзакции — миллисекунды."""
+    with engine.begin() as connection:
+        for table in reversed(Base.metadata.sorted_tables):
+            connection.execute(table.delete())
+        if engine.dialect.name == "sqlite" and connection.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+        ).first():
+            connection.exec_driver_sql("DELETE FROM sqlite_sequence")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def database_schema():
+    Base.metadata.create_all(engine)
+    yield
+    # Схема живёт весь прогон; удаление файлов делает cleanup_test_root.
+    engine.dispose()
+
+
 @pytest.fixture(autouse=True)
-def clean_database():
+def clean_database(database_schema):
     reset_local_rate_limits()
+    reset_redis_clients()
     reset_metrics()
     reset_alert_rate_limits()
     shutil.rmtree(test_upload_path, ignore_errors=True)
-    Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    _reset_database()
     yield
-    Base.metadata.drop_all(engine)
-    engine.dispose()
-    _remove_sqlite_files()
     shutil.rmtree(test_upload_path, ignore_errors=True)
 
 
