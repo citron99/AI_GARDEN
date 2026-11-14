@@ -60,7 +60,12 @@ def generate_due_notifications(
         .join(Plant, Plant.id == Reminder.plant_id)
         .join(Garden, Garden.id == Plant.garden_id)
         .join(User, User.id == Garden.user_id)
-        .where(Reminder.completed_at.is_(None), Reminder.due_at >= now, Reminder.due_at < end)
+        .where(
+            Reminder.completed_at.is_(None),
+            Reminder.due_at >= now,
+            Reminder.due_at < end,
+            User.is_blocked.is_(False),
+        )
     ).all()
     for reminder, plant, user in reminder_rows:
         language = user.language if user.language in {"ru", "lv", "en"} else "ru"
@@ -74,9 +79,21 @@ def generate_due_notifications(
                         event_at=_aware(reminder.due_at), key=f"reminder:{reminder.id}",
                         delivery_channel=reminder.preferred_channel)
 
-    users = list(db.scalars(select(User).order_by(User.id)))
+    # Заблокированный пользователь не должен получать ни сезонные задачи,
+    # ни погодные предупреждения — их всё равно некому доставить.
+    users = list(db.scalars(select(User).where(User.is_blocked.is_(False)).order_by(User.id)))
+    active_user_ids = [user.id for user in users]
+    gardens: list[Garden] = []
+    if active_user_ids:
+        gardens = list(
+            db.scalars(
+                select(Garden)
+                .where(Garden.user_id.in_(active_user_ids))
+                .order_by(Garden.user_id, Garden.id)
+            )
+        )
     gardens_by_user: dict[int, list[Garden]] = {}
-    for garden in db.scalars(select(Garden).order_by(Garden.user_id, Garden.id)):
+    for garden in gardens:
         gardens_by_user.setdefault(garden.user_id, []).append(garden)
     for user in users:
         gardens = gardens_by_user.get(user.id, [])

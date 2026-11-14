@@ -46,6 +46,82 @@ def test_open_meteo_forecast_warnings_and_cache():
     assert len(requests) == 2
 
 
+def test_weather_warnings_are_localized():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "geocoding-api" in request.url.host:
+            return httpx.Response(200, json={"results": [{
+                "name": "Rīga",
+                "country_code": "LV",
+                "latitude": 56.95,
+                "longitude": 24.1,
+                "timezone": "Europe/Riga",
+            }]})
+        return httpx.Response(200, json={
+            "timezone": "Europe/Riga",
+            "daily": {
+                "time": ["2026-07-12"],
+                "weather_code": [65],
+                "temperature_2m_max": [31],
+                "temperature_2m_min": [-1],
+                "precipitation_sum": [42],
+                "precipitation_probability_max": [95],
+                "snowfall_sum": [0],
+                "wind_speed_10m_max": [54],
+                "wind_gusts_10m_max": [82],
+                "et0_fao_evapotranspiration": [0.8],
+            },
+        })
+
+    service = WeatherService(httpx.Client(transport=httpx.MockTransport(handler)))
+    expected = {
+        "ru": {"frost": "Заморозок", "heat": "Сильная жара",
+               "heavy_rain": "Сильные осадки", "strong_wind": "Сильный ветер"},
+        "lv": {"frost": "Sals", "heat": "Stiprs karstums",
+               "heavy_rain": "Stipri nokrišņi", "strong_wind": "Stiprs vējš"},
+        "en": {"frost": "Frost", "heat": "Extreme heat",
+               "heavy_rain": "Heavy precipitation", "strong_wind": "Strong wind"},
+    }
+    for language, titles in expected.items():
+        warnings = {item.kind: item for item in service.get_forecast("Riga", language).warnings}
+        assert {kind: warning.title for kind, warning in warnings.items()} == titles
+        assert all(warning.advice for warning in warnings.values())
+
+    # Неизвестный язык не должен ломать прогноз: отдаём английские тексты.
+    fallback = {item.kind: item for item in service.get_forecast("Riga", "de").warnings}
+    assert fallback["frost"].title == "Frost"
+
+
+def test_weather_cache_is_bounded():
+    geocoding_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "geocoding-api" in request.url.host:
+            name = request.url.params["name"]
+            geocoding_requests.append(name)
+            return httpx.Response(200, json={"results": [{
+                "name": name,
+                "latitude": 56.95,
+                "longitude": 24.1,
+            }]})
+        return httpx.Response(200, json={
+            "timezone": "UTC",
+            "daily": {"time": ["2026-07-12"], "temperature_2m_max": [20], "temperature_2m_min": [10]},
+        })
+
+    service = WeatherService(httpx.Client(transport=httpx.MockTransport(handler)))
+    service.CACHE_MAX_ENTRIES = 3
+    for index in range(10):
+        service.get_forecast(f"Place {index}")
+    assert len(service._cache) == 3
+
+    calls_before = len(geocoding_requests)
+    service.get_forecast("Place 9")
+    assert len(geocoding_requests) == calls_before
+    # Давние записи вытеснены и запрашиваются заново.
+    service.get_forecast("Place 0")
+    assert geocoding_requests[-1] == "Place 0"
+
+
 def test_forecast_falls_back_to_secondary_host():
     hosts = []
 

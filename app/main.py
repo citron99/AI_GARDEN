@@ -48,6 +48,11 @@ async def lifespan(_: FastAPI):
     validate_runtime_settings()
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     yield
+    # На shutdown явно закрываем пул соединений: иначе воркеры uvicorn/gunicorn
+    # могут оставить открытые соединения к БД до жёсткого завершения процесса.
+    from app.database import engine
+
+    engine.dispose()
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)

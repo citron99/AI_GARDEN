@@ -2807,6 +2807,68 @@ def test_queued_jobs_count_toward_monthly_quota(client, monkeypatch):
     assert client.post("/api/v1/diagnoses/async", headers=headers, json=payload).status_code == 429
 
 
+def test_dispatch_failure_marks_job_failed_and_returns_503(client, monkeypatch):
+    plant, headers = create_plant(client)
+    photo_id = client.post(
+        f"/api/v1/plants/{plant['id']}/photos",
+        headers=headers,
+        files=[("files", ("leaf.jpg", image_bytes(), "image/jpeg"))],
+    ).json()[0]["id"]
+
+    def broken_dispatch(*_args, **_kwargs):
+        raise RuntimeError("broker is down")
+
+    monkeypatch.setattr(task_queue_module, "dispatch_diagnosis_job", broken_dispatch)
+    response = client.post(
+        "/api/v1/diagnoses/async",
+        headers=headers,
+        json={
+            "plant_id": plant["id"],
+            "symptoms": "На листьях появились заметные изменения",
+            "damaged_part": "leaf",
+            "photo_ids": [photo_id],
+        },
+    )
+    assert response.status_code == 503
+    with SessionLocal() as db:
+        job = db.scalar(select(DiagnosisJob))
+        assert job.status == "failed"
+        assert job.error_type == "queue_unavailable"
+
+
+def test_dispatch_failure_with_missing_job_still_returns_503(client, monkeypatch):
+    plant, headers = create_plant(client)
+    photo_id = client.post(
+        f"/api/v1/plants/{plant['id']}/photos",
+        headers=headers,
+        files=[("files", ("leaf.jpg", image_bytes(), "image/jpeg"))],
+    ).json()[0]["id"]
+
+    def broken_dispatch_and_cleanup(*_args, **_kwargs):
+        # Задание могло исчезнуть (ручная чистка, purge очереди) между commit
+        # и обработкой ошибки: обращение к None превращало бы 503 в 500.
+        with SessionLocal() as cleanup:
+            job = cleanup.scalar(select(DiagnosisJob))
+            cleanup.delete(job)
+            cleanup.commit()
+        raise RuntimeError("broker is down")
+
+    monkeypatch.setattr(task_queue_module, "dispatch_diagnosis_job", broken_dispatch_and_cleanup)
+    response = client.post(
+        "/api/v1/diagnoses/async",
+        headers=headers,
+        json={
+            "plant_id": plant["id"],
+            "symptoms": "На листьях появились заметные изменения",
+            "damaged_part": "leaf",
+            "photo_ids": [photo_id],
+        },
+    )
+    assert response.status_code == 503
+    with SessionLocal() as db:
+        assert db.scalar(select(DiagnosisJob)) is None
+
+
 def test_background_job_retries_transient_provider_errors(client, monkeypatch):
     plant, headers = create_plant(client)
     photo_id = client.post(
@@ -3223,3 +3285,23 @@ def test_photo_download_is_private(client):
         client.delete(f"/api/v1/photos/{uploaded['id']}", headers=owner_headers).status_code == 204
     )
     assert client.get(f"/api/v1/photos/{uploaded['id']}", headers=owner_headers).status_code == 404
+
+
+def test_application_shutdown_disposes_database_pool(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.database as database_module
+    from app.main import app as fastapi_app
+
+    class FakeEngine:
+        def __init__(self) -> None:
+            self.dispose_calls = 0
+
+        def dispose(self) -> None:
+            self.dispose_calls += 1
+
+    fake_engine = FakeEngine()
+    monkeypatch.setattr(database_module, "engine", fake_engine)
+    with TestClient(fastapi_app):
+        assert fake_engine.dispose_calls == 0
+    assert fake_engine.dispose_calls == 1

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import UTC, date, datetime
 from threading import Lock
 from time import monotonic
@@ -14,6 +15,45 @@ class WeatherServiceError(RuntimeError):
     pass
 
 
+_WARNING_TEXT: dict[str, dict[str, tuple[str, str]]] = {
+    "frost_critical": {
+        "ru": ("Заморозок", "Защитите чувствительные растения и проверьте укрытия вечером."),
+        "lv": ("Sals", "Aizsargājiet jutīgos augus un vakarā pārbaudiet segumus."),
+        "en": ("Frost", "Protect sensitive plants and check covers in the evening."),
+    },
+    "frost_warning": {
+        "ru": ("Риск заморозка", "Защитите чувствительные растения и проверьте укрытия вечером."),
+        "lv": ("Salu risks", "Aizsargājiet jutīgos augus un vakarā pārbaudiet segumus."),
+        "en": ("Frost risk", "Protect sensitive plants and check covers in the evening."),
+    },
+    "heat": {
+        "ru": ("Сильная жара", "Проверьте влажность почвы утром; не поливайте автоматически без проверки."),
+        "lv": ("Stiprs karstums", "No rīta pārbaudiet augsnes mitrumu; nelejiet automātiski bez pārbaudes."),
+        "en": ("Extreme heat", "Check soil moisture in the morning; do not water automatically without checking."),
+    },
+    "heavy_rain": {
+        "ru": ("Сильные осадки", "Проверьте дренаж и отложите полив и обработки до уточнения условий."),
+        "lv": ("Stipri nokrišņi", "Pārbaudiet drenāžu un atlieciet laistīšanu un apstrādes līdz apstākļu precizēšanai."),
+        "en": ("Heavy precipitation", "Check drainage and postpone watering and treatments until conditions are confirmed."),
+    },
+    "strong_wind": {
+        "ru": ("Сильный ветер", "Закрепите опоры, контейнеры и лёгкие укрытия."),
+        "lv": ("Stiprs vējš", "Nostipriniet balstus, konteinerus un vieglos segumus."),
+        "en": ("Strong wind", "Secure supports, containers, and lightweight covers."),
+    },
+    "snow": {
+        "ru": ("Снег", "Проверьте укрытия и осторожно снимайте тяжёлый мокрый снег с ветвей."),
+        "lv": ("Sniegs", "Pārbaudiet segumus un uzmanīgi noņemiet smago slapjo sniegu no zariem."),
+        "en": ("Snow", "Check covers and carefully remove heavy wet snow from branches."),
+    },
+    "irrigation_check": {
+        "ru": ("Проверить потребность в поливе", "Проверьте влажность почвы у корней; прогноз сам по себе не означает необходимость полива."),
+        "lv": ("Pārbaudīt laistīšanas nepieciešamību", "Pārbaudiet augsnes mitrumu pie saknēm; prognoze pati par sevi nenozīmē, ka ir jālaista."),
+        "en": ("Check irrigation need", "Check soil moisture at the roots; the forecast alone does not mean watering is required."),
+    },
+}
+
+
 class WeatherService:
     GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
     # резервный хост: у api.open-meteo.com бывает недоступен маршрут (ConnectTimeout)
@@ -26,10 +66,11 @@ class WeatherService:
         "precipitation_probability_max,snowfall_sum,wind_speed_10m_max,"
         "wind_gusts_10m_max,et0_fao_evapotranspiration"
     )
+    CACHE_MAX_ENTRIES = 256
 
     def __init__(self, client: httpx.Client | None = None) -> None:
         self._client = client or httpx.Client(timeout=settings.weather_timeout_seconds)
-        self._cache: dict[str, tuple[float, WeatherForecastRead]] = {}
+        self._cache: OrderedDict[str, tuple[float, WeatherForecastRead]] = OrderedDict()
         self._lock = Lock()
 
     def get_forecast(self, location: str, language: str = "ru") -> WeatherForecastRead:
@@ -41,20 +82,35 @@ class WeatherService:
         now = monotonic()
         with self._lock:
             cached = self._cache.get(key)
-            if cached and cached[0] > now:
-                return cached[1].model_copy(deep=True)
+            if cached is not None:
+                expires_at, forecast = cached
+                if expires_at > now:
+                    self._cache.move_to_end(key)
+                    return forecast.model_copy(deep=True)
+                del self._cache[key]
 
         try:
             place = self._geocode(location, language)
-            forecast = self._forecast(place)
+            forecast = self._forecast(place, language)
         except WeatherServiceError:
             raise
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             raise WeatherServiceError("Погодный сервис временно недоступен") from exc
 
+        self._remember(key, forecast, now)
+        return forecast.model_copy(deep=True)
+
+    def _remember(self, key: str, forecast: WeatherForecastRead, now: float) -> None:
         with self._lock:
             self._cache[key] = (now + settings.weather_cache_seconds, forecast)
-        return forecast.model_copy(deep=True)
+            self._cache.move_to_end(key)
+            expired = [
+                item for item, (expires_at, _) in self._cache.items() if expires_at <= now
+            ]
+            for item in expired:
+                del self._cache[item]
+            while len(self._cache) > self.CACHE_MAX_ENTRIES:
+                self._cache.popitem(last=False)
 
     def _geocode(self, location: str, language: str) -> dict:
         response = self._client.get(
@@ -70,7 +126,7 @@ class WeatherService:
             raise WeatherServiceError("Погодный сервис вернул неполные координаты")
         return place
 
-    def _forecast(self, place: dict) -> WeatherForecastRead:
+    def _forecast(self, place: dict, language: str) -> WeatherForecastRead:
         params = {
             "latitude": place["latitude"],
             "longitude": place["longitude"],
@@ -118,7 +174,7 @@ class WeatherService:
                 et0_mm=value("et0_fao_evapotranspiration", index),
             ))
 
-        warnings = [warning for day in daily for warning in self._warnings_for_day(day)]
+        warnings = [warning for day in daily for warning in self._warnings_for_day(day, language)]
         return WeatherForecastRead(
             location=place.get("name") or "",
             country_code=place.get("country_code"),
@@ -131,57 +187,68 @@ class WeatherService:
         )
 
     @staticmethod
-    def _warnings_for_day(day: WeatherDailyRead) -> list[WeatherWarningRead]:
+    def _warning_text(kind: str, language: str) -> tuple[str, str]:
+        translations = _WARNING_TEXT[kind]
+        return translations.get(language, translations["en"])
+
+    @classmethod
+    def _warnings_for_day(cls, day: WeatherDailyRead, language: str) -> list[WeatherWarningRead]:
         warnings: list[WeatherWarningRead] = []
         if day.temperature_min_c <= settings.weather_frost_threshold_c:
             critical = day.temperature_min_c <= 0
+            title, advice = cls._warning_text("frost_critical" if critical else "frost_warning", language)
             warnings.append(WeatherWarningRead(
                 date=day.date,
                 kind="frost",
                 severity="critical" if critical else "warning",
-                title="Заморозок" if critical else "Риск заморозка",
-                advice="Защитите чувствительные растения и проверьте укрытия вечером.",
+                title=title,
+                advice=advice,
             ))
         if day.temperature_max_c >= settings.weather_heat_threshold_c:
+            title, advice = cls._warning_text("heat", language)
             warnings.append(WeatherWarningRead(
                 date=day.date,
                 kind="heat",
                 severity="critical" if day.temperature_max_c >= 35 else "warning",
-                title="Сильная жара",
-                advice="Проверьте влажность почвы утром; не поливайте автоматически без проверки.",
+                title=title,
+                advice=advice,
             ))
         if day.precipitation_mm >= settings.weather_heavy_rain_threshold_mm:
+            title, advice = cls._warning_text("heavy_rain", language)
             warnings.append(WeatherWarningRead(
                 date=day.date,
                 kind="heavy_rain",
                 severity="critical" if day.precipitation_mm >= 40 else "warning",
-                title="Сильные осадки",
-                advice="Проверьте дренаж и отложите полив и обработки до уточнения условий.",
+                title=title,
+                advice=advice,
             ))
         strongest_wind = max(day.wind_speed_max_kmh, day.wind_gusts_max_kmh or 0)
         if strongest_wind >= settings.weather_wind_threshold_kmh:
+            title, advice = cls._warning_text("strong_wind", language)
             warnings.append(WeatherWarningRead(
                 date=day.date,
                 kind="strong_wind",
                 severity="critical" if strongest_wind >= 75 else "warning",
-                title="Сильный ветер",
-                advice="Закрепите опоры, контейнеры и лёгкие укрытия.",
+                title=title,
+                advice=advice,
             ))
         if day.snowfall_cm >= 1:
+            title, advice = cls._warning_text("snow", language)
             warnings.append(WeatherWarningRead(
                 date=day.date,
                 kind="snow",
                 severity="warning",
-                title="Снег",
-                advice="Проверьте укрытия и осторожно снимайте тяжёлый мокрый снег с ветвей.",
+                title=title,
+                advice=advice,
             ))
         if day.precipitation_mm <= 0.5 and (day.et0_mm or 0) >= 4 and day.temperature_max_c >= 20:
+            title, advice = cls._warning_text("irrigation_check", language)
             warnings.append(WeatherWarningRead(
                 date=day.date,
                 kind="irrigation_check",
                 severity="info",
-                title="Проверить потребность в поливе",
-                advice="Проверьте влажность почвы у корней; прогноз сам по себе не означает необходимость полива.",
+                title=title,
+                advice=advice,
             ))
         return warnings
 

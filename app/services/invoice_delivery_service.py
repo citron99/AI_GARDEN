@@ -48,8 +48,8 @@ def process_invoice_delivery(delivery_id: int) -> str | None:
             admin_id = delivery.requested_by_admin_id
             recipient = delivery.recipient
     except Exception as exc:  # любая ошибка отправки фиксируется в статусе доставки
-        # В базе остаётся только имя класса исключения, поэтому трейс — в лог:        # иначе невозможно отличить отказ адреса от падения SMTP.
-        logger.exception("invoice_delivery_failed", extra={"delivery_id": delivery_id})
+        # В базе остаётся только имя класса исключения, поэтому трейс — в лог:
+        # иначе невозможно отличить отказ адреса от падения SMTP.
         logger.exception("invoice_delivery_failed", extra={"delivery_id": delivery_id})
         with SessionLocal() as db:
             delivery = db.get(PartnerInvoiceDelivery, delivery_id)

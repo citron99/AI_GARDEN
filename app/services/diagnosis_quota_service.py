@@ -75,20 +75,24 @@ def enforce_reanalysis_quota(diagnosis: Diagnosis, db: Session) -> None:
 
 
 def _dispatch_or_fail(job: DiagnosisJob, db: Session) -> DiagnosisJob:
+    # id читаем до expire_all: если задание успеют удалить, обращение к
+    # атрибуту просроченного объекта поднимет ObjectDeletedError вместо 503.
+    job_id = job.id
     try:
-        task_queue.dispatch_diagnosis_job(job.id, gateway=gateway.ai_gateway)
+        task_queue.dispatch_diagnosis_job(job_id, gateway=gateway.ai_gateway)
     except Exception:
-        logger.exception("Could not dispatch diagnosis job", extra={"job_id": job.id})
+        logger.exception("Could not dispatch diagnosis job", extra={"job_id": job_id})
         db.expire_all()
-        persisted = db.get(DiagnosisJob, job.id)
-        persisted.status = "failed"
-        persisted.error_type = "queue_unavailable"
-        persisted.error_message = "Очередь диагностики временно недоступна"
-        persisted.completed_at = datetime.now(UTC)
-        db.commit()
+        persisted = db.scalar(select(DiagnosisJob).where(DiagnosisJob.id == job_id))
+        if persisted is not None:
+            persisted.status = "failed"
+            persisted.error_type = "queue_unavailable"
+            persisted.error_message = "Очередь диагностики временно недоступна"
+            persisted.completed_at = datetime.now(UTC)
+            db.commit()
         raise HTTPException(503, "Очередь диагностики временно недоступна")
     db.expire_all()
-    return cast(DiagnosisJob, db.get(DiagnosisJob, job.id))
+    return cast(DiagnosisJob, db.get(DiagnosisJob, job_id))
 
 
 def create_and_dispatch_diagnosis_job(

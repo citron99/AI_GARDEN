@@ -2,7 +2,7 @@
 
 from calendar import monthrange
 from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.models import Reminder
 
@@ -11,8 +11,17 @@ def aware_utc(value: datetime) -> datetime:
     return (value.replace(tzinfo=UTC) if value.tzinfo is None else value).astimezone(UTC)
 
 
+def _safe_zone(timezone_name: str) -> ZoneInfo:
+    # В старых записях мог сохраниться несуществующий пояс: прогноз напоминания
+    # не должен падать с 500, поэтому считаем такой случай UTC.
+    try:
+        return ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
+
+
 def next_occurrence(due_at: datetime, recurrence: str, timezone_name: str) -> datetime:
-    zone = ZoneInfo(timezone_name)
+    zone = _safe_zone(timezone_name)
     local = aware_utc(due_at).astimezone(zone)
     if recurrence in {"daily", "weekly"}:
         days = 1 if recurrence == "daily" else 7

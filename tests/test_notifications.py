@@ -6,8 +6,53 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 
 from app.database import SessionLocal
-from app.models import TelegramAccount, User, UserNotification
+from app.models import Reminder, TelegramAccount, User, UserNotification
 from app.services import notification_service
+
+
+def test_blocked_user_gets_no_generated_notifications(client):
+    response = client.post("/api/v1/auth/register", json={
+        "email": "blocked@example.com",
+        "name": "Blocked",
+        "password": "strong-password",
+        "language": "en",
+    })
+    assert response.status_code == 201
+    headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+    garden = client.post(
+        "/api/v1/gardens",
+        headers=headers,
+        json={"name": "Garden", "kind": "greenhouse", "location": "Riga"},
+    )
+    assert garden.status_code == 201
+    plant = client.post("/api/v1/plants", headers=headers, json={
+        "garden_id": garden.json()["id"],
+        "name": "Apple",
+        "taxon_id": "solanum.lycopersicum",
+        "growing_place": "greenhouse",
+        "region": "Riga",
+    })
+    assert plant.status_code == 201
+
+    # 20.09 попадает и напоминание, и сезонная задача (осенняя уборка),
+    # поэтому без фильтра по is_blocked тест упал бы на любом из путей.
+    now = datetime(2026, 9, 19, 12, tzinfo=UTC)
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "blocked@example.com"))
+        user.is_blocked = True
+        db.add(Reminder(
+            plant_id=plant.json()["id"],
+            kind="watering",
+            title="Water the apple tree",
+            due_at=now + timedelta(hours=2),
+        ))
+        db.commit()
+
+    with SessionLocal() as db:
+        assert notification_service.generate_due_notifications(
+            db, now=now, include_weather=False
+        ) == 0
+        assert db.scalars(select(UserNotification)).all() == []
 
 
 def test_pending_notification_is_delivered_to_telegram_once(client, monkeypatch):
