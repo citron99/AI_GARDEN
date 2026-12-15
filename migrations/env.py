@@ -1,7 +1,7 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool, text
+from sqlalchemy import String, engine_from_config, pool, text
 
 from app import models  # noqa: F401 - registers ORM metadata
 from app.config import settings
@@ -63,6 +63,8 @@ def run_migrations_offline() -> None:
         compare_type=compare_column_type,
         include_object=include_object,
     )
+    # В offline SQL нет существующей таблицы, поэтому меняем тип до автоматического CREATE.
+    context.get_context()._version.c.version_num.type = String(255)
     with context.begin_transaction():
         context.run_migrations()
 

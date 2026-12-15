@@ -150,7 +150,15 @@ class GeminiMultimodalGateway:
                 classified = self._classify_status(response.status_code, local_request_id, response_ms)
                 logger.error("ai_request_failed %s", json.dumps({"request_id": classified.request_id, "error_type": classified.error_type, "response_ms": response_ms}))
                 raise classified
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise AIProviderError(
+                    "AI-провайдер вернул некорректный JSON",
+                    error_type="provider_error",
+                    request_id=local_request_id,
+                    response_ms=response_ms,
+                ) from exc
             candidates = data.get("candidates") or []
             finish_reason = candidates[0].get("finishReason") if candidates else None
             if finish_reason in {"SAFETY", "RECITATION", "BLOCKLIST"}:

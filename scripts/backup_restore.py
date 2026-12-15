@@ -24,6 +24,7 @@ class PostgresTarget:
     database: str
     username: str
     password: str | None
+    query: tuple[tuple[str, str], ...] = ()
 
     @property
     def confirmation_name(self) -> str:
@@ -42,6 +43,10 @@ def parse_postgres_target(database_url: str) -> PostgresTarget:
         database=url.database,
         username=url.username,
         password=url.password,
+        query=tuple(
+            (key, value[-1] if isinstance(value, tuple) else value)
+            for key, value in url.query.items()
+        ),
     )
 
 
@@ -55,6 +60,12 @@ def _sha256(path: Path) -> str:
 
 def _postgres_env(target: PostgresTarget) -> dict[str, str]:
     environment = os.environ.copy()
+    for key, value in target.query:
+        if key == "application_name":
+            environment["PGAPPNAME"] = value
+            continue
+        option = "".join(character if character.isalnum() else "_" for character in key)
+        environment[f"PG{option.upper()}"] = value
     if target.password:
         environment["PGPASSWORD"] = target.password
     else:
@@ -168,6 +179,7 @@ def restore_postgres_backup(
         "--no-owner",
         "--no-acl",
         "--exit-on-error",
+        "--single-transaction",
         *_connection_arguments(target),
         str(backup_path),
     ]
@@ -265,12 +277,10 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     backup = subparsers.add_parser("postgres-backup")
-    backup.add_argument("--database-url", default=os.getenv("DATABASE_URL"))
     backup.add_argument("--output-dir", type=Path, required=True)
     backup.add_argument("--pg-dump", default="pg_dump")
 
     restore = subparsers.add_parser("postgres-restore")
-    restore.add_argument("--database-url", default=os.getenv("DATABASE_URL"))
     restore.add_argument("--backup", type=Path, required=True)
     restore.add_argument("--confirm-target", required=True)
     restore.add_argument("--pg-restore", default="pg_restore")
@@ -285,24 +295,25 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = _build_parser().parse_args()
-    if args.command in {"postgres-backup", "postgres-restore"} and not args.database_url:
-        raise SystemExit("DATABASE_URL or --database-url is required")
+    database_url = os.getenv("DATABASE_URL")
+    if args.command in {"postgres-backup", "postgres-restore"} and not database_url:
+        raise SystemExit("DATABASE_URL is required")
     if args.command == "postgres-backup":
         backup, manifest = create_postgres_backup(
-            args.database_url,
+            database_url,
             args.output_dir,
             pg_dump=args.pg_dump,
         )
         print(json.dumps({"backup": str(backup), "manifest": str(manifest)}))
         return 0
     if args.command == "postgres-restore":
-        manifest = restore_postgres_backup(
-            args.database_url,
+        restore_manifest = restore_postgres_backup(
+            database_url,
             args.backup,
             confirm_target=args.confirm_target,
             pg_restore=args.pg_restore,
         )
-        print(json.dumps({"restored": str(args.backup), "sha256": manifest["sha256"]}))
+        print(json.dumps({"restored": str(args.backup), "sha256": restore_manifest["sha256"]}))
         return 0
 
     if not args.bucket:

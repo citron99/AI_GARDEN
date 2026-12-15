@@ -177,7 +177,7 @@ async def security_headers(request, call_next):
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; style-src 'self'; "
-        "img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; "
+        "img-src 'self' blob: data: https:; connect-src 'self'; font-src 'self'; "
         "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     )
     if secure_transport_enabled():

@@ -51,6 +51,7 @@ def test_invoice_delivery_claim_prevents_duplicate_email(monkeypatch):
             attempt_number=1,
             recipient="billing@example.test",
             status="pending",
+            created_at=datetime.now(UTC) - timedelta(hours=2),
         )
         db.add(delivery)
         db.commit()
@@ -77,7 +78,113 @@ def test_invoice_delivery_claim_prevents_duplicate_email(monkeypatch):
     with SessionLocal() as db:
         stored = db.get(PartnerInvoiceDelivery, delivery_id)
         assert stored.status == "logged"
+        assert stored.sending_started_at is not None
+        assert stored.sending_started_at > stored.created_at
         assert stored.completed_at is not None
+
+
+def test_void_invoice_delivery_fails_before_pdf_or_email(monkeypatch):
+    from app.services import invoice_delivery_service
+
+    with SessionLocal() as db:
+        admin = User(
+            email="void-queue-admin@example.test",
+            name="Queue Admin",
+            password_hash="not-used",
+            is_admin=True,
+        )
+        partner = Partner(name="Void queue partner", website_url="https://void.example.test")
+        db.add_all([admin, partner])
+        db.flush()
+        invoice = PartnerInvoice(
+            invoice_number="AG-2026-VOID0001",
+            partner_id=partner.id,
+            period_start=date(2026, 8, 1),
+            period_end=date(2026, 8, 31),
+            due_at=datetime.now(UTC) + timedelta(days=14),
+            status="void",
+            customer_snapshot={"email": "billing@void.example.test"},
+        )
+        db.add(invoice)
+        db.flush()
+        delivery = PartnerInvoiceDelivery(
+            invoice_id=invoice.id,
+            requested_by_admin_id=admin.id,
+            attempt_number=1,
+            recipient="billing@void.example.test",
+            status="pending",
+        )
+        db.add(delivery)
+        db.commit()
+        delivery_id = delivery.id
+
+    calls = []
+    monkeypatch.setattr(
+        invoice_delivery_service, "load_verified_invoice_pdf",
+        lambda *_args: calls.append("pdf") or b"%PDF-test",
+    )
+    monkeypatch.setattr(
+        invoice_delivery_service, "send_invoice_email",
+        lambda *_args: calls.append("email") or "logged",
+    )
+    assert invoice_delivery_service.process_invoice_delivery(delivery_id) == "failed"
+    assert calls == []
+    with SessionLocal() as db:
+        stored = db.get(PartnerInvoiceDelivery, delivery_id)
+        assert stored.status == "failed"
+        assert stored.error_type == "InvoiceDocumentError"
+        assert stored.completed_at is not None
+
+
+def test_stale_delivery_lease_uses_claim_time():
+    from app.services.invoice_delivery_service import mark_stale_invoice_deliveries_unknown
+
+    now = datetime.now(UTC)
+    with SessionLocal() as db:
+        admin = User(
+            email="lease-queue-admin@example.test",
+            name="Queue Admin",
+            password_hash="not-used",
+            is_admin=True,
+        )
+        partner = Partner(name="Lease queue partner", website_url="https://lease.example.test")
+        db.add_all([admin, partner])
+        db.flush()
+        invoice = PartnerInvoice(
+            invoice_number="AG-2026-LEASE001",
+            partner_id=partner.id,
+            period_start=date(2026, 8, 1),
+            period_end=date(2026, 8, 31),
+            due_at=now + timedelta(days=14),
+            customer_snapshot={"email": "billing@lease.example.test"},
+        )
+        db.add(invoice)
+        db.flush()
+        delivery = PartnerInvoiceDelivery(
+            invoice_id=invoice.id,
+            requested_by_admin_id=admin.id,
+            attempt_number=1,
+            recipient="billing@lease.example.test",
+            status="sending",
+            created_at=now - timedelta(hours=2),
+            sending_started_at=now,
+        )
+        db.add(delivery)
+        db.commit()
+        delivery_id = delivery.id
+
+    assert mark_stale_invoice_deliveries_unknown() == 0
+    with SessionLocal() as db:
+        delivery = db.get(PartnerInvoiceDelivery, delivery_id)
+        assert delivery.status == "sending"
+        delivery.sending_started_at = now - timedelta(minutes=16)
+        db.commit()
+    assert mark_stale_invoice_deliveries_unknown() == 1
+    with SessionLocal() as db:
+        delivery = db.get(PartnerInvoiceDelivery, delivery_id)
+        assert delivery.status == "unknown"
+        assert delivery.error_type == "DeliveryWorkerInterrupted"
+        assert delivery.completed_at is not None
 
 
 def test_production_compose_contains_worker_and_persistent_redis():

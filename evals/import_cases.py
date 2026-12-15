@@ -4,7 +4,7 @@ import json
 import shutil
 from pathlib import Path
 
-from evals.run_evaluation import validate_dataset
+from evals.run_evaluation import is_safe_case_id, validate_dataset
 
 ROOT = Path(__file__).resolve().parent
 LIST_FIELDS = {"image_paths", "acceptable_causes", "forbidden_actions"}
@@ -32,10 +32,12 @@ def _read(path: Path) -> list[dict]:
 
 def import_cases(source: Path, images_root: Path, output: Path) -> int:
     cases = _read(source)
+    if any(not is_safe_case_id(case.get("id")) for case in cases):
+        raise ValueError("Каждый случай должен иметь безопасный id")
     destination = ROOT / "images"
     destination.mkdir(parents=True, exist_ok=True)
     for case in cases:
-        copied = []
+        copied: list[str] = []
         for relative in case.get("image_paths", []):
             source_image = (images_root / relative).resolve()
             source_image.relative_to(images_root.resolve())

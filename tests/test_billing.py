@@ -2,13 +2,17 @@ import hashlib
 import hmac
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from threading import Barrier, Lock
 
+import pytest
 from PIL import Image
 from sqlalchemy import select
 
 from app.config import settings
-from app.database import SessionLocal
+from app.database import SessionLocal, engine
 from app.models import (
     AccountDeletionRequest,
     BillingEvent,
@@ -128,18 +132,30 @@ def test_signed_webhook_activates_subscription_once(client, monkeypatch):
     )
     assert bad.status_code == 400
 
-    older_event = {
-        **event,
-        "id": "evt_subscription_older",
-        "created": event["created"] - 60,
-        "data": {"object": {**event["data"]["object"], "status": "past_due"}},
-    }
-    older_payload, older_signature = signed_payload(older_event, secret)
-    assert client.post(
-        "/api/v1/billing/stripe/webhook", content=older_payload,
-        headers={"Stripe-Signature": older_signature},
-    ).status_code == 200
-    assert client.get("/api/v1/billing/subscription", headers=headers).json()["status"] == "active"
+    for suffix, created in (("older", event["created"] - 60), ("equal", event["created"])):
+        stale_event = {
+            **event,
+            "id": f"evt_subscription_{suffix}",
+            "created": created,
+            "data": {"object": {
+                **event["data"]["object"],
+                "status": "past_due",
+                "cancel_at_period_end": True,
+            }},
+        }
+        stale_payload, stale_signature = signed_payload(stale_event, secret)
+        assert client.post(
+            "/api/v1/billing/stripe/webhook", content=stale_payload,
+            headers={"Stripe-Signature": stale_signature},
+        ).status_code == 200
+        status = client.get("/api/v1/billing/subscription", headers=headers).json()
+        assert status["status"] == "active"
+        assert status["cancel_at_period_end"] is False
+        with SessionLocal() as db:
+            stored_event = db.scalar(select(BillingEvent).where(
+                BillingEvent.provider_event_id == stale_event["id"]
+            ))
+            assert stored_event is not None and stored_event.processed is False
 
 
 def test_webhook_rejects_old_signature_and_unknown_price(client, monkeypatch):
@@ -197,14 +213,13 @@ def test_checkout_and_portal_use_server_side_subscription_data(client, monkeypat
     ).status_code == 422
 
     with SessionLocal() as db:
-        db.add(Subscription(
-            user_id=user_id,
-            plan="pro",
-            provider="stripe",
-            provider_customer_id="cus_portal",
-            provider_subscription_id="sub_portal",
-            status="active",
-        ))
+        subscription = db.scalar(select(Subscription).where(Subscription.user_id == user_id))
+        if subscription is None:
+            subscription = Subscription(user_id=user_id, plan="pro", provider="stripe")
+            db.add(subscription)
+        subscription.provider_customer_id = "cus_portal"
+        subscription.provider_subscription_id = "sub_portal"
+        subscription.status = "active"
         db.commit()
     assert client.post(
         "/api/v1/billing/checkout", headers=headers, json={"plan": "pro"}
@@ -215,6 +230,81 @@ def test_checkout_and_portal_use_server_side_subscription_data(client, monkeypat
         lambda subscription: "https://billing.stripe.test/portal",
     )
     assert client.post("/api/v1/billing/portal", headers=headers).json()["url"].startswith("https://")
+
+
+def test_checkout_retries_reuse_key_and_completed_session_allows_rotation(client, monkeypatch):
+    from app.services import billing_service
+
+    headers = register(client, "checkout-retry@example.com")
+    user_id = client.get("/api/v1/users/me", headers=headers).json()["id"]
+    monkeypatch.setattr(settings, "billing_provider", "stripe")
+    monkeypatch.setattr(settings, "stripe_price_pro_monthly", "price_pro_test")
+    keys = []
+
+    def create_session(path, data, idempotency_key=None):
+        keys.append(idempotency_key)
+        return {"url": "https://checkout.stripe.test/session"}
+
+    monkeypatch.setattr(billing_service, "_stripe_post", create_session)
+    for _ in range(2):
+        assert client.post(
+            "/api/v1/billing/checkout", headers=headers, json={"plan": "pro"}
+        ).status_code == 200
+    assert len(keys) == 2 and keys[0] == keys[1]
+
+    with SessionLocal() as db:
+        subscription = db.scalar(select(Subscription).where(Subscription.user_id == user_id))
+        assert subscription is not None
+        session_created = int(time.time()) - 120
+        assert billing_service.process_stripe_event(db, {
+            "id": "evt_subscription_before_checkout",
+            "type": "customer.subscription.created",
+            "created": session_created + 60,
+            "data": {"object": {
+                "id": "sub_checkout_retry",
+                "customer": "cus_checkout_retry",
+                "status": "incomplete",
+                "metadata": {"user_id": str(user_id)},
+                "items": {"data": [{
+                    "price": {"id": "price_pro_test"},
+                    "current_period_end": session_created + 86400,
+                }]},
+            }},
+        }) is True
+        assert billing_service.process_stripe_event(db, {
+            "id": "evt_checkout_key_rotation",
+            "type": "checkout.session.completed",
+            "created": session_created + 60,
+            "data": {"object": {
+                "mode": "subscription",
+                "created": session_created,
+                "customer": "cus_checkout_retry",
+                "subscription": "sub_checkout_retry",
+                "metadata": {"user_id": str(user_id)},
+            }},
+        }) is True
+        assert subscription.checkout_idempotency_key is None
+
+    assert client.post(
+        "/api/v1/billing/checkout", headers=headers, json={"plan": "pro"}
+    ).status_code == 200
+    assert keys[-1] != keys[0]
+
+
+def test_cancel_subscription_reports_missing_and_rejects_provider_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import billing_service
+
+    status_code = 404
+    monkeypatch.setattr(
+        billing_service.httpx, "delete",
+        lambda *args, **kwargs: SimpleNamespace(status_code=status_code),
+    )
+    assert billing_service.cancel_stripe_subscription("sub_missing", 1) is False
+    status_code = 503
+    with pytest.raises(billing_service.BillingProviderError):
+        billing_service.cancel_stripe_subscription("sub_broken", 1)
 
 
 def test_paid_account_deletion_waits_for_stripe_webhook(client, monkeypatch):
@@ -283,6 +373,39 @@ def test_paid_account_deletion_waits_for_stripe_webhook(client, monkeypatch):
         assert db.scalar(select(StorageDeletionOutbox.id)) is None
 
 
+def test_missing_stripe_subscription_allows_immediate_account_deletion(client, monkeypatch):
+    import app.routers.users as users_module
+
+    headers = register(client, "delete-missing-subscription@example.com")
+    user_id = client.get("/api/v1/users/me", headers=headers).json()["id"]
+    with SessionLocal() as db:
+        db.add(Subscription(
+            user_id=user_id,
+            plan="pro",
+            provider="stripe",
+            provider_customer_id="cus_missing",
+            provider_subscription_id="sub_missing",
+            status="active",
+        ))
+        db.commit()
+    monkeypatch.setattr(
+        users_module, "cancel_stripe_subscription",
+        lambda subscription_id, deleted_user_id: False,
+    )
+    response = client.request(
+        "DELETE", "/api/v1/users/me", headers=headers,
+        json={"password": "strong-password"},
+    )
+    assert response.status_code == 204
+    with SessionLocal() as db:
+        assert db.get(User, user_id) is None
+        assert db.scalar(select(Subscription).where(Subscription.user_id == user_id)) is None
+        assert db.scalar(select(AccountDeletionRequest).where(
+            AccountDeletionRequest.user_id == user_id
+        )) is None
+        assert db.scalar(select(StorageDeletionOutbox.id)) is None
+
+
 def test_deleted_event_for_other_subscription_does_not_touch_current_one(client, monkeypatch):
     headers = register(client, "multi-subscription@example.com")
     user_id = client.get("/api/v1/users/me", headers=headers).json()["id"]
@@ -326,6 +449,233 @@ def test_deleted_event_for_other_subscription_does_not_touch_current_one(client,
             BillingEvent.provider_event_id == "evt_deleted_previous_subscription",
         ))
         assert event_row is not None and not event_row.processed
+
+
+def test_late_old_checkout_completion_does_not_replace_current_subscription():
+    from app.services.billing_service import process_stripe_event
+
+    now = datetime.now(UTC)
+    with SessionLocal() as db:
+        user = User(email="old-checkout@example.com", name="Payer", password_hash="unused")
+        db.add(user)
+        db.flush()
+        db.add(Subscription(
+            user_id=user.id,
+            plan="pro",
+            provider="stripe",
+            provider_customer_id="cus_current",
+            provider_subscription_id="sub_current",
+            status="active",
+            last_event_created_at=now,
+        ))
+        db.commit()
+        user_id = user.id
+
+    with SessionLocal() as db:
+        assert process_stripe_event(db, {
+            "id": "evt_late_old_checkout",
+            "type": "checkout.session.completed",
+            "created": int(now.timestamp()) + 60,
+            "data": {"object": {
+                "mode": "subscription",
+                "created": int((now - timedelta(hours=1)).timestamp()),
+                "customer": "cus_current",
+                "subscription": "sub_old",
+                "metadata": {"user_id": str(user_id)},
+            }},
+        }) is True
+        subscription = db.scalar(select(Subscription).where(Subscription.user_id == user_id))
+        assert subscription.provider_customer_id == "cus_current"
+        assert subscription.provider_subscription_id == "sub_current"
+        event = db.scalar(select(BillingEvent).where(
+            BillingEvent.provider_event_id == "evt_late_old_checkout"
+        ))
+        assert event is not None and event.processed is False
+
+
+def test_equal_timestamp_invoice_failure_does_not_replace_current_status():
+    from app.services.billing_service import process_stripe_event
+
+    timestamp = int(time.time())
+    now = datetime.fromtimestamp(timestamp, UTC)
+    with SessionLocal() as db:
+        user = User(email="equal-invoice@example.com", name="Payer", password_hash="unused")
+        db.add(user)
+        db.flush()
+        subscription = Subscription(
+            user_id=user.id,
+            plan="pro",
+            provider="stripe",
+            provider_customer_id="cus_equal_invoice",
+            provider_subscription_id="sub_equal_invoice",
+            status="active",
+            last_event_created_at=now,
+        )
+        db.add(subscription)
+        db.commit()
+        assert process_stripe_event(db, {
+            "id": "evt_equal_invoice_failure",
+            "type": "invoice.payment_failed",
+            "created": timestamp,
+            "data": {"object": {
+                "customer": "cus_equal_invoice",
+                "subscription": "sub_equal_invoice",
+            }},
+        }) is True
+        assert subscription.status == "active"
+        event = db.scalar(select(BillingEvent).where(
+            BillingEvent.provider_event_id == "evt_equal_invoice_failure"
+        ))
+        assert event is not None and event.processed is False
+
+
+def test_webhook_enforces_size_while_streaming_and_accepts_exact_limit(client, monkeypatch):
+    monkeypatch.setattr(settings, "billing_provider", "stripe")
+    monkeypatch.setattr(settings, "stripe_webhook_max_bytes", 32)
+    declared = client.post(
+        "/api/v1/billing/stripe/webhook",
+        content=b"{}",
+        headers={"Content-Length": "1024"},
+    )
+    assert declared.status_code == 413
+
+    consumed = []
+    messages = iter((
+        (b"{", True),
+        (b"x" * 32, True),
+        (b"this chunk must not be read", False),
+    ))
+
+    async def receive():
+        body, more_body = next(messages)
+        consumed.append(body)
+        return {"type": "http.request", "body": body, "more_body": more_body}
+
+    import asyncio
+
+    from fastapi import HTTPException, Request
+
+    from app.billing import stripe_webhook
+
+    request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/billing/stripe/webhook",
+        "headers": [],
+    }, receive)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(stripe_webhook(request))
+    assert error.value.status_code == 413
+    assert consumed == [b"{", b"x" * 32]
+
+    secret = "whsec_exact-limit-test"
+    monkeypatch.setattr(settings, "stripe_webhook_secret", secret)
+    payload, signature = signed_payload({
+        "id": "evt_exact_limit",
+        "type": "unsupported.event",
+        "created": int(time.time()),
+        "data": {"object": {}},
+    }, secret)
+    monkeypatch.setattr(settings, "stripe_webhook_max_bytes", len(payload))
+    exact = client.post(
+        "/api/v1/billing/stripe/webhook", content=payload,
+        headers={"Stripe-Signature": signature},
+    )
+    assert exact.status_code == 200
+    assert exact.json() == {"received": True, "new_event": True}
+
+
+def test_non_duplicate_integrity_error_is_not_acknowledged(client, monkeypatch):
+    from app.services import billing_service
+
+    headers = register(client, "billing-integrity@example.com")
+    user_id = client.get("/api/v1/users/me", headers=headers).json()["id"]
+    with SessionLocal() as db:
+        db.add(Subscription(user_id=user_id, plan="pro", provider="stripe", status="pending"))
+        db.commit()
+
+    def violate_subscription_uniqueness(db, obj):
+        db.add(Subscription(user_id=user_id, plan="pro", provider="stripe", status="pending"))
+        return None
+
+    monkeypatch.setattr(billing_service, "_upsert_subscription", violate_subscription_uniqueness)
+    monkeypatch.setattr(settings, "billing_provider", "stripe")
+    monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_integrity-test")
+    monkeypatch.setattr(settings, "stripe_secret_key", "sk_test_not-called")
+    monkeypatch.setattr(settings, "stripe_price_pro_monthly", "price_pro_test")
+    payload, signature = signed_payload({
+        "id": "evt_non_duplicate_integrity",
+        "type": "customer.subscription.updated",
+        "created": int(time.time()),
+        "data": {"object": {"id": "sub_integrity", "metadata": {"user_id": str(user_id)}}},
+    }, "whsec_integrity-test")
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app, raise_server_exceptions=False) as error_client:
+        response = error_client.post(
+            "/api/v1/billing/stripe/webhook", content=payload,
+            headers={"Stripe-Signature": signature},
+        )
+    assert response.status_code == 500
+    with SessionLocal() as db:
+        assert db.scalar(select(BillingEvent).where(
+            BillingEvent.provider_event_id == "evt_non_duplicate_integrity"
+        )) is None
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="Требуется PostgreSQL FOR UPDATE")
+def test_postgres_concurrent_checkout_uses_one_idempotency_key(client, monkeypatch):
+    from app.services import billing_service
+
+    headers = register(client, "postgres-checkout-race@example.com")
+    monkeypatch.setattr(settings, "billing_provider", "stripe")
+    monkeypatch.setattr(settings, "stripe_price_pro_monthly", "price_pro_test")
+    both_requests_released_db_lock = Barrier(2)
+    keys = []
+    keys_lock = Lock()
+
+    def create_session(path, data, idempotency_key=None):
+        with keys_lock:
+            keys.append(idempotency_key)
+        both_requests_released_db_lock.wait(timeout=10)
+        return {"url": "https://checkout.stripe.test/session"}
+
+    monkeypatch.setattr(billing_service, "_stripe_post", create_session)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(
+            lambda _: client.post(
+                "/api/v1/billing/checkout", headers=headers, json={"plan": "pro"}
+            ),
+            range(2),
+        ))
+    assert [response.status_code for response in responses] == [200, 200]
+    assert len(keys) == 2 and keys[0] == keys[1]
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="Требуется конкурентный PostgreSQL")
+def test_postgres_concurrent_duplicate_event_is_reserved_once():
+    from app.services.billing_service import process_stripe_event
+
+    event = {
+        "id": "evt_postgres_duplicate_race",
+        "type": "unsupported.event",
+        "created": int(time.time()),
+        "data": {"object": {}},
+    }
+    start = Barrier(2)
+
+    def process():
+        with SessionLocal() as db:
+            start.wait(timeout=10)
+            return process_stripe_event(db, event)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(lambda _: process(), range(2)))
+    assert results == [False, True]
+    with SessionLocal() as db:
+        assert db.query(BillingEvent).count() == 1
 
 
 def test_subscription_deleted_event_does_not_finalize_unrelated_request(client, monkeypatch):

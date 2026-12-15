@@ -2,6 +2,8 @@ from datetime import UTC, datetime, time, timedelta, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.models import Garden, Plant, Reminder, TelegramAccount, User, UserNotification
@@ -28,17 +30,24 @@ def _add(
 ) -> bool:
     if key in existing:
         return False
-    db.add(UserNotification(
-        user_id=user_id,
-        kind=kind,
-        title=title,
-        body=body,
-        event_at=event_at,
-        deduplication_key=key,
-        delivery_channel=delivery_channel,
-    ))
+    values = {
+        "user_id": user_id,
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "event_at": event_at,
+        "deduplication_key": key,
+        "delivery_channel": delivery_channel,
+    }
+    insert = postgresql_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    inserted_id = db.execute(
+        insert(UserNotification)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=["deduplication_key"])
+        .returning(UserNotification.id)
+    ).scalar_one_or_none()
     existing.add(key)
-    return True
+    return inserted_id is not None
 
 
 def generate_due_notifications(
@@ -129,12 +138,14 @@ def generate_due_notifications(
     return created
 
 
-def _pending_notifications_query(now: datetime):
-    return (
+def _pending_notifications_query(now: datetime, notification_id: int | None = None):
+    statement = (
         select(UserNotification, TelegramAccount)
         .join(TelegramAccount, TelegramAccount.user_id == UserNotification.user_id)
+        .join(User, User.id == UserNotification.user_id)
         .where(
             TelegramAccount.active.is_(True),
+            User.is_blocked.is_(False),
             UserNotification.telegram_sent_at.is_(None),
             UserNotification.event_at < now + timedelta(hours=24),
             UserNotification.delivery_attempts < 5,
@@ -142,17 +153,26 @@ def _pending_notifications_query(now: datetime):
         )
         .order_by(UserNotification.created_at)
         .limit(200)
-        # Параллельный воркер пропускает уже заблокированные строки,
-        # чтобы не отправить одно уведомление дважды (на SQLite — no-op).
-        .with_for_update(skip_locked=True)
     )
+    if notification_id is not None:
+        statement = statement.where(UserNotification.id == notification_id).with_for_update(
+            skip_locked=True
+        )
+    return statement
 
 
 def deliver_pending_telegram_notifications(db: Session, *, now: datetime | None = None) -> tuple[int, int]:
     now = _aware(now or datetime.now(UTC)).astimezone(UTC)
     rows = db.execute(_pending_notifications_query(now)).all()
+    notification_ids = [notification.id for notification, _ in rows]
     sent = failed = 0
-    for notification, account in rows:
+    for notification_id in notification_ids:
+        locked = db.execute(
+            _pending_notifications_query(now, notification_id=notification_id)
+        ).first()
+        if locked is None:
+            continue
+        notification, account = locked
         notification.delivery_attempts += 1
         try:
             send_message(account.chat_id, f"{notification.title}\n{notification.body}")
@@ -163,8 +183,7 @@ def deliver_pending_telegram_notifications(db: Session, *, now: datetime | None 
             notification.telegram_sent_at = now
             notification.last_delivery_error = None
             sent += 1
-        # Задача выполняется в Celery с task_acks_late и жёстким time_limit: при
-        # убитом воркере она возвращается в очередь, а общий commit на весь батч
-        # означал бы повторную доставку уже ушедших сообщений.
+        # Блокировка только этой строки держится до commit: остальные уведомления
+        # доступны другому воркеру, а уже отправленное переживает restart задачи.
         db.commit()
     return sent, failed

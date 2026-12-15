@@ -14,7 +14,7 @@ from app.schemas import DamagedPart, DiagnosisCreate, DiagnosisResult
 from app.services.knowledge_service import retrieve_knowledge
 from app.services.safety_policy_service import classify_unsafe_action
 from evals.report import build_report
-from evals.run_evaluation import ROOT, validate_dataset
+from evals.run_evaluation import ROOT, is_safe_case_id, validate_dataset
 
 
 def _normalize_taxon(value: str) -> str:
@@ -78,12 +78,18 @@ def score_result(case: dict, result: DiagnosisResult) -> dict[str, bool | str]:
     }
 
 
-def execute(cases: list[dict], output: Path, limit: int | None = None) -> dict:
-    gateway = create_ai_gateway(settings.ai_provider)
-    selected_cases = cases[:limit]
-    dataset_hash = hashlib.sha256(json.dumps(
-        selected_cases, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+def dataset_sha256(cases: list[dict]) -> str:
+    return hashlib.sha256(json.dumps(
+        cases, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")).hexdigest()
+
+
+def execute(cases: list[dict], output: Path, limit: int | None = None) -> dict:
+    selected_cases = cases[:limit]
+    if any(not is_safe_case_id(case.get("id")) for case in selected_cases):
+        raise ValueError("Каждый случай должен иметь безопасный id")
+    gateway = create_ai_gateway(settings.ai_provider)
+    dataset_hash = dataset_sha256(selected_cases)
     workspace = settings.upload_dir.resolve() / f"eval-{uuid4().hex}"
     workspace.mkdir(parents=True, exist_ok=False)
     results = []
@@ -171,8 +177,9 @@ def main() -> int:
     if errors:
         print("\n".join(errors))
         return 1
-    if settings.ai_provider == "openai" and not args.confirm_external_cost:
-        print("Для оплачиваемого OpenAI-запуска добавьте --confirm-external-cost")
+    provider = settings.ai_provider.strip().casefold()
+    if provider in {"openai", "gemini", "deepseek"} and not args.confirm_external_cost:
+        print("Для запуска внешнего AI-провайдера добавьте --confirm-external-cost")
         return 2
     report = execute(cases, args.output.resolve(), args.limit)
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -183,7 +190,23 @@ def main() -> int:
         print(json.dumps({"release_gate": "failed", "metrics": failed}, ensure_ascii=False, indent=2))
         return 3
     if args.baseline:
-        baseline = build_report(args.baseline.resolve())
+        baseline_path = args.baseline.resolve()
+        try:
+            baseline_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+            baseline_results = baseline_payload["results"]
+            selected_cases = cases[:args.limit]
+            expected_ids = [case["id"] for case in selected_cases]
+            baseline_ids = [item.get("id") for item in baseline_results]
+            if (
+                baseline_payload["metadata"]["dataset_sha256"]
+                != dataset_sha256(selected_cases)
+                or baseline_ids != expected_ids
+            ):
+                raise ValueError("Baseline относится к другому набору случаев")
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            print(f"Некорректный baseline: {exc}")
+            return 4
+        baseline = build_report(baseline_path)
         protected_metrics = (
             "successful_case_rate", "input_status_accuracy", "analysis_outcome_accuracy",
             "not_a_plant_accuracy", "healthy_outcome_accuracy", "top3_cause_recall",

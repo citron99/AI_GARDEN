@@ -854,6 +854,9 @@ class PartnerInvoiceDelivery(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )
+    sending_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -985,6 +988,9 @@ class Subscription(Base):
     provider_subscription_id: Mapped[str | None] = mapped_column(
         String(120), nullable=True, unique=True
     )
+    checkout_idempotency_key: Mapped[str | None] = mapped_column(
+        String(120), nullable=True
+    )
     status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
     current_period_end: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -1062,6 +1068,9 @@ class TelegramUpdate(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     update_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     response_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     sent: Mapped[bool] = mapped_column(Boolean, default=False, index=True)

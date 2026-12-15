@@ -1,6 +1,24 @@
+import io
+
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect
+
+
+def test_offline_migration_uses_wide_version_table():
+    config = Config("alembic.ini")
+    config.set_main_option(
+        "sqlalchemy.url",
+        "postgresql+psycopg://gardener:password@db/gardener",
+    )
+    output = io.StringIO()
+    config.output_buffer = output
+
+    command.upgrade(config, "head", sql=True)
+
+    sql = output.getvalue()
+    assert "version_num VARCHAR(255)" in sql
+    assert "version_num VARCHAR(32)" not in sql
 
 
 def test_migrations_upgrade_and_downgrade(tmp_path):
@@ -59,6 +77,10 @@ def test_migrations_upgrade_and_downgrade(tmp_path):
         "photo_id",
     ]
     assert "is_admin" in {column["name"] for column in inspector.get_columns("users")}
+    assert "user_id" in {column["name"] for column in inspector.get_columns("telegram_updates")}
+    assert "checkout_idempotency_key" in {
+        column["name"] for column in inspector.get_columns("subscriptions")
+    }
     assert "size_bytes" in {
         column["name"] for column in inspector.get_columns("plant_photos")
     }
@@ -115,6 +137,7 @@ def test_migrations_upgrade_and_downgrade(tmp_path):
         "recipient",
         "status",
         "error_type",
+        "sending_started_at",
         "completed_at",
     }.issubset(
         {

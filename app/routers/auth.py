@@ -51,6 +51,14 @@ def _set_refresh_cookie(response: Response, refresh_token: str) -> None:
         samesite="lax",
         path="/api/v1/auth",
     )
+    response.set_cookie(
+        "ai_garden_session",
+        "1",
+        max_age=settings.refresh_token_expire_days * 86400,
+        secure=secure_transport_enabled(),
+        samesite="lax",
+        path="/",
+    )
 
 
 @router.post("/register", response_model=TokenRead, status_code=201)
@@ -103,7 +111,7 @@ def login(
     db: Session = Depends(get_db),
 ) -> TokenRead:
     enforce_auth_rate_limit(
-        "login", f"{request.client.host if request.client else 'unknown'}:{payload.email}"
+        "login", f"{request.client.host if request.client else 'unknown'}:{payload.email.strip().lower()}"
     )
     user = db.scalar(select(User).where(func.lower(User.email) == payload.email.strip().lower()))
     if not user or user.is_blocked or not verify_password(payload.password, user.password_hash):
@@ -173,6 +181,7 @@ def logout_session(
     if refresh_token:
         revoke_refresh_token(refresh_token, db)
     response.delete_cookie("ai_garden_refresh", path="/api/v1/auth")
+    response.delete_cookie("ai_garden_session", path="/")
     response.status_code = 204
     return response
 

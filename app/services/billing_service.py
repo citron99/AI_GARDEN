@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -41,7 +42,7 @@ def _stripe_post(path: str, data: dict[str, str], idempotency_key: str | None = 
     return payload
 
 
-def cancel_stripe_subscription(subscription_id: str, user_id: int) -> None:
+def cancel_stripe_subscription(subscription_id: str, user_id: int) -> bool:
     headers = {
         "Authorization": f"Bearer {settings.stripe_secret_key}",
         "Stripe-Version": settings.stripe_api_version,
@@ -55,8 +56,11 @@ def cancel_stripe_subscription(subscription_id: str, user_id: int) -> None:
         )
     except httpx.HTTPError as exc:
         raise BillingProviderError("Платёжный сервис временно недоступен") from exc
-    if response.status_code >= 400 and response.status_code != 404:
+    if response.status_code == 404:
+        return False
+    if response.status_code >= 400:
         raise BillingProviderError("Не удалось отменить подписку")
+    return True
 
 
 def create_checkout_session(user: User, subscription: Subscription | None) -> str:
@@ -75,7 +79,12 @@ def create_checkout_session(user: User, subscription: Subscription | None) -> st
         data["customer"] = subscription.provider_customer_id
     else:
         data["customer_email"] = user.email
-    payload = _stripe_post("checkout/sessions", data, f"checkout-{user.id}-{uuid4()}")
+    idempotency_key = (
+        subscription.checkout_idempotency_key
+        if subscription and subscription.checkout_idempotency_key
+        else f"checkout-{user.id}-{uuid4()}"
+    )
+    payload = _stripe_post("checkout/sessions", data, idempotency_key)
     url = payload.get("url")
     if not isinstance(url, str) or not url.startswith("https://"):
         raise BillingProviderError("Платёжный сервис не вернул безопасную ссылку")
@@ -148,7 +157,9 @@ def _incoming_subscription_id(obj: dict) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _find_subscription(db: Session, obj: dict) -> Subscription | None:
+def _find_subscription(
+    db: Session, obj: dict, *, for_update: bool = False
+) -> Subscription | None:
     external_subscription = _incoming_subscription_id(obj)
     customer = obj.get("customer")
     clauses = []
@@ -157,10 +168,34 @@ def _find_subscription(db: Session, obj: dict) -> Subscription | None:
     if isinstance(customer, str):
         clauses.append(Subscription.provider_customer_id == customer)
     for clause in clauses:
-        subscription = db.scalar(select(Subscription).where(clause))
+        statement = select(Subscription).where(clause)
+        if for_update:
+            statement = statement.with_for_update().execution_options(populate_existing=True)
+        subscription = db.scalar(statement)
         if subscription:
             return subscription
     return None
+
+
+def _lock_existing_subscription(
+    db: Session, obj: dict, user_id: int | None = None
+) -> Subscription | None:
+    candidate = _find_subscription(db, obj)
+    owner_id = candidate.user_id if candidate else user_id
+    if owner_id is None:
+        return None
+    user = db.scalar(select(User).where(User.id == owner_id).with_for_update())
+    if user is None:
+        return None
+    subscription = _find_subscription(db, obj, for_update=True)
+    if subscription is None and user_id is not None:
+        subscription = db.scalar(
+            select(Subscription)
+            .where(Subscription.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    return subscription
 
 
 def _matches_stored_subscription(subscription: Subscription, obj: dict) -> bool:
@@ -176,13 +211,11 @@ def _matches_stored_subscription(subscription: Subscription, obj: dict) -> bool:
 
 
 def _upsert_subscription(db: Session, obj: dict) -> Subscription | None:
-    subscription = _find_subscription(db, obj)
     user_id = _metadata_user_id(obj)
-    if not subscription and user_id and db.get(User, user_id):
-        subscription = db.scalar(select(Subscription).where(Subscription.user_id == user_id))
-        if not subscription:
-            subscription = Subscription(user_id=user_id, plan="pro", provider="stripe", status="pending")
-            db.add(subscription)
+    subscription = _lock_existing_subscription(db, obj, user_id)
+    if not subscription and user_id:
+        subscription = Subscription(user_id=user_id, plan="pro", provider="stripe", status="pending")
+        db.add(subscription)
     return subscription
 
 
@@ -191,14 +224,30 @@ def process_stripe_event(db: Session, event: dict) -> bool:
     if db.scalar(select(BillingEvent.id).where(BillingEvent.provider_event_id == event_id)):
         return False
     event_type = event["type"]
+    billing_event = BillingEvent(provider_event_id=event_id, event_type=event_type, processed=False)
+    db.add(billing_event)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return False
     event_created_at = _unix_datetime(event.get("created"))
     obj = ((event.get("data") or {}).get("object") or {})
     processed = False
     if isinstance(obj, dict) and event_type == "checkout.session.completed" and obj.get("mode") == "subscription":
         subscription = _upsert_subscription(db, obj)
         if subscription:
+            session_created_at = _unix_datetime(obj.get("created"))
+            last_event_at = _utc(subscription.last_event_created_at)
+            if session_created_at is None or (
+                last_event_at and session_created_at <= last_event_at
+            ):
+                db.commit()
+                return True
             subscription.provider_customer_id = obj.get("customer") or subscription.provider_customer_id
             subscription.provider_subscription_id = obj.get("subscription") or subscription.provider_subscription_id
+            subscription.checkout_idempotency_key = None
+            subscription.last_event_created_at = session_created_at
             processed = True
     elif isinstance(obj, dict) and event_type in {
         "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted",
@@ -206,14 +255,13 @@ def process_stripe_event(db: Session, event: dict) -> bool:
         subscription = _upsert_subscription(db, obj)
         if subscription:
             last_event_at = _utc(subscription.last_event_created_at)
-            if last_event_at and event_created_at and event_created_at < last_event_at:
-                db.add(BillingEvent(provider_event_id=event_id, event_type=event_type, processed=False))
+            if last_event_at and event_created_at and event_created_at <= last_event_at:
                 db.commit()
                 return True
             if not _matches_stored_subscription(subscription, obj):
-                db.add(BillingEvent(provider_event_id=event_id, event_type=event_type, processed=False))
                 db.commit()
                 return True
+            subscription.checkout_idempotency_key = None
             items = ((obj.get("items") or {}).get("data") or [])
             price_id = None
             if items and isinstance(items[0], dict):
@@ -240,13 +288,13 @@ def process_stripe_event(db: Session, event: dict) -> bool:
             subscription.cancel_at_period_end = bool(obj.get("cancel_at_period_end", False))
             processed = True
     elif isinstance(obj, dict) and event_type == "invoice.payment_failed":
-        subscription = _find_subscription(db, obj)
+        subscription = _lock_existing_subscription(db, obj)
         if subscription and _matches_stored_subscription(subscription, obj):
             last_event_at = _utc(subscription.last_event_created_at)
-            if not last_event_at or not event_created_at or event_created_at >= last_event_at:
+            if not last_event_at or not event_created_at or event_created_at > last_event_at:
                 subscription.status = "past_due"
                 subscription.last_event_created_at = event_created_at or subscription.last_event_created_at
                 processed = True
-    db.add(BillingEvent(provider_event_id=event_id, event_type=event_type, processed=processed))
+    billing_event.processed = processed
     db.commit()
     return True

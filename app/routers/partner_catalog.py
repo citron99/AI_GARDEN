@@ -149,7 +149,7 @@ def recommendation_products(
             Product.active.is_(True),
             Product.in_stock.is_(True),
             Product.moderation_status == "approved",
-            Product.category.in_(("tools", "irrigation")),
+            Product.category.in_(("tools", "irrigation", "protection")),
             Partner.active.is_(True),
             ProductRecommendationRule.active.is_(True),
             ProductRecommendationRule.expert_verified.is_(True),
@@ -157,6 +157,10 @@ def recommendation_products(
                 ProductRecommendationRule.registry_entry_id.is_(None),
                 and_(
                     RegulatedProductRegistration.status == "active",
+                    or_(
+                        RegulatedProductRegistration.valid_from.is_(None),
+                        RegulatedProductRegistration.valid_from <= date.today(),
+                    ),
                     or_(
                         RegulatedProductRegistration.valid_until.is_(None),
                         RegulatedProductRegistration.valid_until >= date.today(),

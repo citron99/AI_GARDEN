@@ -18,6 +18,76 @@ async function assertNoHorizontalOverflow(page) {
   expect(dimensions.scrollWidth).toBeLessThanOrEqual(dimensions.clientWidth + 1);
 }
 
+async function registerUser(page, prefix, navigate = true) {
+  if (navigate) await page.goto("/");
+  await page.locator("#languageSelect").selectOption("ru");
+  await page.locator("#registerTab").click();
+  await page.locator("#registerForm input[name='name']").fill(prefix);
+  await page.locator("#registerForm input[name='email']").fill(
+    `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}@example.test`,
+  );
+  await page.locator("#registerForm input[name='password']").fill("e2e-strong-password");
+  await page.locator("#registerForm button[type='submit']").click();
+  await expect(page.locator("#appView")).toBeVisible();
+}
+
+async function createGarden(page, name) {
+  await page.locator("#showGardenForm").click();
+  await page.locator("#gardenForm input[name='name']").fill(name);
+  const response = page.waitForResponse((item) =>
+    item.url().endsWith("/api/v1/gardens") && item.request().method() === "POST");
+  await page.locator("#gardenForm button[type='submit']").click();
+  expect((await response).status()).toBe(201);
+  await expect(page.locator("#gardenList")).toContainText(name);
+}
+
+async function createPlant(page, name) {
+  await page.locator("#showPlantForm").click();
+  await page.locator("#plantForm input[name='name']").fill(name);
+  const response = page.waitForResponse((item) =>
+    item.url().endsWith("/api/v1/plants") && item.request().method() === "POST");
+  await page.locator("#plantForm button[type='submit']").click();
+  const created = await response;
+  expect(created.status()).toBe(201);
+  await expect(page.locator("#plantTitle")).toHaveText(name);
+  return created.json();
+}
+
+async function selectPhoto(page) {
+  const pngBase64 = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 32;
+    canvas.height = 32;
+    canvas.getContext("2d").fillRect(0, 0, 32, 32);
+    return canvas.toDataURL("image/png").split(",")[1];
+  });
+  await page.locator("#photoInput").setInputFiles({
+    name: "e2e-leaf.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(pngBase64, "base64"),
+  });
+}
+
+async function stubWeather(page) {
+  await page.route(/\/api\/v1\/gardens\/\d+\/weather$/, async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      json: {
+        provider: "E2E weather",
+        source_url: "https://open-meteo.com/",
+        location: "E2E location",
+        country_code: "LV",
+        latitude: 56.95,
+        longitude: 24.1,
+        timezone: "Europe/Riga",
+        fetched_at: "2026-07-15T12:00:00Z",
+        daily: [],
+        warnings: [],
+      },
+    });
+  });
+}
+
 
 test("gardener completes diagnosis, answers, reminder, and product journey", async ({ page }) => {
   const consoleErrors = [];
@@ -166,4 +236,234 @@ test("gardener completes diagnosis, answers, reminder, and product journey", asy
   await assertNoHorizontalOverflow(page);
   await assertNoSeriousAccessibilityViolations(page);
   expect(consoleErrors).toEqual([]);
+});
+
+
+test("account switch clears private workspace state and object URLs", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__revokedObjectUrls = [];
+    const revoke = URL.revokeObjectURL.bind(URL);
+    URL.revokeObjectURL = (url) => {
+      window.__revokedObjectUrls.push(url);
+      revoke(url);
+    };
+  });
+  await stubWeather(page);
+  await registerUser(page, "first-account");
+  await createGarden(page, "Private garden A");
+  await createPlant(page, "Private tomato A");
+  await selectPhoto(page);
+  await page.locator("#diagnosisForm textarea[name='symptoms']").fill("Листья первого аккаунта");
+  await page.locator("#diagnoseButton").click();
+  await expect(page.locator("#diagnosisMessage")).toHaveText("Анализ завершён", { timeout: 20_000 });
+  await expect(page.locator("#resultPanel")).toContainText("Предварительная оценка");
+  await expect(page.locator("#historyList")).toContainText("Листья первого аккаунта");
+
+  await page.locator("#logoutButton").click();
+  await expect(page.locator("#authView")).toBeVisible();
+  await registerUser(page, "second-account", false);
+
+  await expect(page.locator("#plantWorkspace")).toBeHidden();
+  await expect(page.locator("#emptyState")).toBeVisible();
+  await expect(page.locator("#plantTitle")).toBeEmpty();
+  await expect(page.locator("#resultPanel")).toBeEmpty();
+  await expect(page.locator("#historyList")).toBeEmpty();
+  await expect(page.locator("#photoPreview")).toBeEmpty();
+  await expect(page.locator("#gardenList")).not.toContainText("Private garden A");
+  await expect(page.locator("#plantList")).not.toContainText("Private tomato A");
+  expect(await page.evaluate(() => window.__revokedObjectUrls.length)).toBeGreaterThan(0);
+});
+
+
+test("late plant response cannot overwrite the newly selected plant", async ({ page }) => {
+  await stubWeather(page);
+  await registerUser(page, "delayed-history");
+  await createGarden(page, "Race garden");
+  const first = await createPlant(page, "Plant A");
+  await createPlant(page, "Plant B");
+
+  let releaseFirstHistory;
+  const firstHistoryGate = new Promise((resolve) => { releaseFirstHistory = resolve; });
+  await page.route(`**/api/v1/plants/${first.id}/history`, async (route) => {
+    await firstHistoryGate;
+    await route.fulfill({
+      contentType: "application/json",
+      json: {
+        diagnoses: [{
+          id: 90001,
+          plant_id: first.id,
+          created_at: "2026-07-15T12:00:00Z",
+          symptoms: "PRIVATE SYMPTOMS FROM PLANT A",
+          result: { input_status: "valid" },
+          photo_ids: [],
+        }],
+        answers: [],
+      },
+    });
+  });
+
+  await page.getByRole("button", { name: /Plant A/ }).click();
+  await page.getByRole("button", { name: /Plant B/ }).click();
+  await expect(page.locator("#plantTitle")).toHaveText("Plant B");
+  await expect(page.locator("#historyList")).toContainText("Диагностик пока нет.");
+  releaseFirstHistory();
+  await page.waitForTimeout(300);
+  await expect(page.locator("#plantTitle")).toHaveText("Plant B");
+  await expect(page.locator("#historyList")).not.toContainText("PRIVATE SYMPTOMS FROM PLANT A");
+});
+
+
+test("diagnosis keeps one plant snapshot across a delayed photo upload", async ({ page }) => {
+  await stubWeather(page);
+  await registerUser(page, "delayed-upload");
+  await createGarden(page, "Upload race garden");
+  const first = await createPlant(page, "Upload plant A");
+  const second = await createPlant(page, "Upload plant B");
+
+  let releaseFirstUpload;
+  const firstUploadGate = new Promise((resolve) => { releaseFirstUpload = resolve; });
+  let firstUploadStarted;
+  const uploadStarted = new Promise((resolve) => { firstUploadStarted = resolve; });
+  await page.route(`**/api/v1/plants/${first.id}/photos`, async (route) => {
+    firstUploadStarted();
+    await firstUploadGate;
+    await route.continue();
+  });
+  let diagnosisPayload = null;
+  await page.route("**/api/v1/diagnoses/async", async (route) => {
+    diagnosisPayload = route.request().postDataJSON();
+    await route.fulfill({
+      contentType: "application/json",
+      json: { id: 90002, status: "failed", error_message: "Stop after mixed request" },
+    });
+  });
+
+  await page.getByRole("button", { name: /Upload plant A/ }).click();
+  await selectPhoto(page);
+  await page.locator("#diagnosisForm textarea[name='symptoms']").fill("Симптомы растения A");
+  await page.locator("#diagnoseButton").click();
+  await uploadStarted;
+  await page.getByRole("button", { name: new RegExp(`Upload plant B`) }).click();
+  await expect(page.locator("#plantTitle")).toHaveText("Upload plant B");
+  releaseFirstUpload();
+  await expect(page.locator("#diagnoseButton")).toBeEnabled({ timeout: 20_000 });
+  expect(diagnosisPayload).toBeNull();
+  expect(second.id).not.toBe(first.id);
+});
+
+
+test("dynamic EN/LV labels translate without changing gardener data", async ({ page }) => {
+  await stubWeather(page);
+  await registerUser(page, "localized-labels");
+  await createGarden(page, "Полив");
+  await createPlant(page, "Дом");
+  await page.locator("#careEventForm button[type='submit']").click();
+  await expect(page.locator("#careEventList .care-kind")).toHaveText("Полив");
+  await page.locator("#reminderForm input[name='title']").fill("Дом");
+  await page.locator("#reminderForm select[name='recurrence']").selectOption("monthly");
+  await page.locator("#reminderForm select[name='preferred_channel']").selectOption("both");
+  await page.locator("#reminderForm button[type='submit']").click();
+
+  await page.locator("#languageSelect").selectOption("en");
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(page.locator("#careEventList .care-kind")).toHaveText("Watering");
+  await expect(page.locator("#reminderList")).toContainText("monthly · App and Telegram");
+  await expect(page.locator("#plantTitle")).toHaveText("Дом");
+  await expect(page.locator("#gardenList strong")).toHaveText("Полив");
+  await expect(page.locator("#reminderList strong")).toHaveText("Дом");
+
+  await page.evaluate(() => window.I18N.setLanguage("lv"));
+  await expect(page.locator("#languageSelect")).toHaveValue("lv");
+  await expect(page.locator("#careEventList .care-kind")).toHaveText("Laistīšana");
+  await expect(page.locator("#plantTitle")).toHaveText("Дом");
+  await expect(page.locator("#gardenList strong")).toHaveText("Полив");
+  await expect(page.locator("#reminderList strong")).toHaveText("Дом");
+});
+
+
+test("password recovery moves keyboard focus into and back from forms", async ({ page }) => {
+  await page.goto("/");
+  await page.locator("#showPasswordReset").click();
+  await expect(page.locator("#passwordResetRequestForm input[name='email']")).toBeFocused();
+  await page.locator("#passwordResetRequestForm .auth-back").click();
+  await expect(page.locator("#loginForm input[name='email']")).toBeFocused();
+
+  await page.goto("/?reset=1#action=reset-password&token=e2e-invalid-token");
+  await expect(page.locator("#passwordResetConfirmForm")).toBeVisible();
+  await expect(page.locator("#passwordResetConfirmForm input[name='new_password']")).toBeFocused();
+});
+
+
+test("logout restores demo login when the server allows it", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#demoLoginButton")).toBeVisible();
+  await registerUser(page, "demo-after-logout");
+  await page.locator("#logoutButton").click();
+  await expect(page.locator("#authView")).toBeVisible();
+  await expect(page.locator("#demoLoginButton")).toBeVisible();
+  await expect(page.locator("#demoLoginButton")).toBeEnabled();
+});
+
+
+test("a newer toast is not hidden by the previous toast timer", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/");
+  await page.evaluate(() => showToast("Первый"));
+  await page.clock.fastForward(2000);
+  await page.evaluate(() => showToast("Второй"));
+  await page.clock.fastForward(1600);
+  await expect(page.locator("#toast")).toBeVisible();
+  await expect(page.locator("#toast")).toHaveText("Второй");
+  await page.clock.fastForward(2000);
+  await expect(page.locator("#toast")).toBeHidden();
+});
+
+
+test("CSP permits HTTPS product images without allowing insecure images", async ({ page }) => {
+  const response = await page.request.get("/");
+  const csp = response.headers()["content-security-policy"];
+  expect(csp).toMatch(/img-src[^;]*\bhttps:/);
+  expect(csp).not.toMatch(/img-src[^;]*\bhttp:/);
+});
+
+
+test("access token stays in memory and refreshes after reload", async ({ page }) => {
+  await registerUser(page, "memory-only-session");
+  await expect(page.locator("#appView")).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("aiGardenToken"))).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem("aiGardenToken"))).toBeNull();
+  await createGarden(page, "Restored garden");
+
+  await page.reload();
+  await expect(page.locator("#appView")).toBeVisible();
+  await expect(page.locator("#gardenList")).toContainText("Restored garden");
+  expect(await page.evaluate(() => sessionStorage.getItem("aiGardenToken"))).toBeNull();
+});
+
+
+test("pending Pro subscription keeps checkout retry available", async ({ page }) => {
+  await page.route("**/api/v1/billing/plans", (route) => route.fulfill({
+    contentType: "application/json",
+    json: [
+      {
+        code: "free", name: "Free", monthly_amount: 0, currency: "eur",
+        features: [], checkout_available: false,
+      },
+      {
+        code: "pro", name: "Pro", monthly_amount: 500, currency: "eur",
+        features: ["Plant diagnosis"], checkout_available: true,
+      },
+    ],
+  }));
+  await page.route("**/api/v1/billing/subscription", (route) => route.fulfill({
+    contentType: "application/json",
+    json: {
+      plan: "pro", status: "pending", current_period_end: null,
+      cancel_at_period_end: false, can_manage: false, billing_enabled: true,
+    },
+  }));
+  await registerUser(page, "pending-checkout");
+  await page.locator("#billingButton").click();
+  const proPlan = page.locator(".billing-plan").filter({ has: page.getByRole("heading", { name: "Pro" }) });
+  await expect(proPlan.getByRole("button", { name: "Перейти к оплате" })).toBeVisible();
 });

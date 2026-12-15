@@ -297,7 +297,7 @@
   }
 
   function translateTextNode(node) {
-    if (!node.nodeValue || !node.nodeValue.trim()) return;
+    if (!node.nodeValue || !node.nodeValue.trim() || node.parentElement?.closest('[translate="no"]')) return;
     const visible = node.nodeValue;
     if (!originals.has(node) || /[А-Яа-яЁё]/.test(visible)) originals.set(node, visible);
     const original = originals.get(node);
@@ -314,16 +314,20 @@
       return;
     }
     if (root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_NODE) return;
+    if (root.nodeType === Node.ELEMENT_NODE && root.closest('[translate="no"]')) return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node;
     while ((node = walker.nextNode())) translateTextNode(node);
     const elements = root.nodeType === Node.ELEMENT_NODE ? [root, ...root.querySelectorAll("[placeholder],[aria-label],[title]")] : [...root.querySelectorAll("[placeholder],[aria-label],[title]")];
-    elements.forEach((element) => ["placeholder", "aria-label", "title"].forEach((attribute) => {
+    elements.forEach((element) => {
+      if (element.closest('[translate="no"]')) return;
+      ["placeholder", "aria-label", "title"].forEach((attribute) => {
       if (!element.hasAttribute(attribute)) return;
       const key = `i18nOriginal${attribute.replace("-", "_")}`;
       if (!element.dataset[key] || /[А-Яа-яЁё]/.test(element.getAttribute(attribute))) element.dataset[key] = element.getAttribute(attribute);
       element.setAttribute(attribute, t(element.dataset[key]));
-    }));
+      });
+    });
   }
 
   function setLanguage(language) {

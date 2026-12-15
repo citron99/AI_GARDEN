@@ -11,6 +11,7 @@ from app.schemas import (
     UserRead,
 )
 from app.services.account_deletion_service import (
+    finalize_account_deletion,
     mark_cancellation_requested,
     mark_cancellation_retry,
     stage_account_deletion,
@@ -59,7 +60,13 @@ def delete_account(
 ) -> Response | dict:
     if not verify_password(payload.password, user.password_hash):
         raise HTTPException(403, "Неверный пароль")
-    subscription = db.scalar(select(Subscription).where(Subscription.user_id == user.id))
+    locked_user = db.scalar(select(User).where(User.id == user.id).with_for_update())
+    if locked_user is None:
+        raise HTTPException(404, "Пользователь не найден")
+    user = locked_user
+    subscription = db.scalar(
+        select(Subscription).where(Subscription.user_id == user.id).with_for_update()
+    )
     if (
         subscription
         and subscription.provider == "stripe"
@@ -73,13 +80,25 @@ def delete_account(
         )
         mark_cancellation_requested(db, deletion_request)
         try:
-            cancel_stripe_subscription(subscription.provider_subscription_id, user.id)
+            subscription_missing = cancel_stripe_subscription(
+                subscription.provider_subscription_id, user.id
+            ) is False
         except BillingProviderError as exc:
             mark_cancellation_retry(db, deletion_request, exc)
             dispatch_operational_alert(
                 "account_deletion_subscription_cancel_failed",
                 details={"user_id": user.id, "attempts": deletion_request.attempts},
             )
+        else:
+            if subscription_missing:
+                finalize_account_deletion(
+                    db,
+                    user.id,
+                    provider_subscription_id=subscription.provider_subscription_id,
+                )
+                db.commit()
+                process_storage_deletion_outbox(db)
+                return Response(status_code=204)
         return {
             "status": "awaiting_subscription_cancellation",
             "account_blocked": True,

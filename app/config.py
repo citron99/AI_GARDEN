@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
@@ -348,3 +349,5 @@ def validate_runtime_settings() -> None:
                 "sk_test_"
             ):
                 raise RuntimeError("Production Stripe требует live secret key")
+        if make_url(settings.database_url).get_backend_name() != "postgresql":
+            raise RuntimeError("Production-запуск требует PostgreSQL в DATABASE_URL")

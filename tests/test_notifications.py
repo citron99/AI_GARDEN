@@ -88,6 +88,34 @@ def test_pending_notification_is_delivered_to_telegram_once(client, monkeypatch)
     assert sent_messages == [(123456, "Seasonal task\nPrepare frost protection")]
 
 
+def test_blocked_user_gets_no_pending_telegram_delivery(client, monkeypatch):
+    response = client.post("/api/v1/auth/register", json={
+        "email": "blocked-delivery@example.com",
+        "name": "Blocked",
+        "password": "strong-password",
+    })
+    assert response.status_code == 201
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "blocked-delivery@example.com"))
+        user.is_blocked = True
+        db.add(TelegramAccount(user_id=user.id, chat_id=123456, active=True))
+        db.add(UserNotification(
+            user_id=user.id,
+            kind="seasonal_task",
+            title="Private notification",
+            body="Must not be delivered",
+            event_at=datetime.now(UTC),
+            deduplication_key="blocked:delivery",
+        ))
+        db.commit()
+
+    sent = []
+    monkeypatch.setattr(notification_service, "send_message", lambda chat_id, text: sent.append(text))
+    with SessionLocal() as db:
+        assert notification_service.deliver_pending_telegram_notifications(db) == (0, 0)
+    assert sent == []
+
+
 def test_already_sent_notifications_survive_killed_task(client, monkeypatch):
     """Задача отдачи работает с task_acks_late и жёстким time_limit: после SIGKILL
     она возвращается в очередь, поэтому уже отправленные сообщения должны быть
@@ -133,11 +161,81 @@ def test_already_sent_notifications_survive_killed_task(client, monkeypatch):
         assert all(item.delivery_attempts == 1 for item in delivered)
 
 
+def test_generation_ignores_conflict_from_stale_dedup_snapshot(client):
+    response = client.post("/api/v1/auth/register", json={
+        "email": "notification-race@example.com",
+        "name": "Race",
+        "password": "strong-password",
+    })
+    assert response.status_code == 201
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "notification-race@example.com"))
+        user_id = user.id
+
+    values = {
+        "user_id": user_id,
+        "kind": "reminder",
+        "title": "Task",
+        "body": "Body",
+        "event_at": datetime.now(UTC),
+        "key": "notification:shared-race",
+    }
+    with SessionLocal() as first:
+        assert notification_service._add(first, set(), **values)
+        first.commit()
+    with SessionLocal() as second:
+        assert not notification_service._add(second, set(), **values)
+        second.commit()
+    with SessionLocal() as db:
+        assert len(list(db.scalars(select(UserNotification)))) == 1
+
+
+def test_delivery_relocks_each_row_for_its_own_commit(client, monkeypatch):
+    response = client.post("/api/v1/auth/register", json={
+        "email": "notification-lock@example.com",
+        "name": "Lock",
+        "password": "strong-password",
+    })
+    assert response.status_code == 201
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "notification-lock@example.com"))
+        db.add(TelegramAccount(user_id=user.id, chat_id=123456, active=True))
+        notification = UserNotification(
+            user_id=user.id,
+            kind="reminder",
+            title="Task",
+            body="Body",
+            event_at=datetime.now(UTC),
+            deduplication_key="notification:row-lock",
+        )
+        db.add(notification)
+        db.commit()
+        notification_id = notification.id
+
+    monkeypatch.setattr(notification_service, "send_message", lambda chat_id, text: None)
+    original_query = notification_service._pending_notifications_query
+    queried_ids = []
+
+    def tracking_query(now, notification_id=None):
+        queried_ids.append(notification_id)
+        if notification_id is None:
+            return original_query(now)
+        return original_query(now, notification_id=notification_id)
+
+    monkeypatch.setattr(notification_service, "_pending_notifications_query", tracking_query)
+    with SessionLocal() as db:
+        assert notification_service.deliver_pending_telegram_notifications(db) == (1, 0)
+    assert queried_ids == [None, notification_id]
+
+
 def test_pending_delivery_query_locks_rows_on_postgres():
     now = datetime(2026, 7, 13, 8, tzinfo=UTC)
-    statement = notification_service._pending_notifications_query(now)
-    compiled = str(statement.compile(dialect=postgresql.dialect()))
-    assert "FOR UPDATE SKIP LOCKED" in compiled
+    batch = str(notification_service._pending_notifications_query(now).compile(dialect=postgresql.dialect()))
+    locked = str(notification_service._pending_notifications_query(
+        now, notification_id=1
+    ).compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE" not in batch
+    assert "FOR UPDATE SKIP LOCKED" in locked
 
 
 def _jpeg_bytes():

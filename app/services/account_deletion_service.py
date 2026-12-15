@@ -14,7 +14,7 @@ def stage_account_deletion(
 ) -> AccountDeletionRequest:
     request = db.scalar(select(AccountDeletionRequest).where(
         AccountDeletionRequest.user_id == user.id,
-    ))
+    ).with_for_update())
     if request is None:
         request = AccountDeletionRequest(
             user_id=user.id,
@@ -53,12 +53,12 @@ def finalize_account_deletion(
     user_id: int,
     provider_subscription_id: str | None = None,
 ) -> bool:
-    user = db.get(User, user_id)
+    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
     if user is None:
         return False
     request = db.scalar(select(AccountDeletionRequest).where(
         AccountDeletionRequest.user_id == user_id,
-    ))
+    ).with_for_update())
     if request is None or request.status not in {"awaiting_webhook", "pending_cancellation"}:
         return False
     if (

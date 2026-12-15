@@ -64,9 +64,13 @@ class DeepSeekGateway:
         if not isinstance(data, dict):
             return AIProviderError("AI-провайдер вернул некорректную структуру результата", request_id=request_id)
         choices = data.get("choices") or []
-        if not choices or choices[0].get("finish_reason") not in {"stop", "length"}:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             return AIProviderError("AI-провайдер не вернул структурированный результат", request_id=request_id)
-        if not str((choices[0].get("message") or {}).get("content") or "").strip():
+        choice = choices[0]
+        message = choice.get("message")
+        if choice.get("finish_reason") not in {"stop", "length"}:
+            return AIProviderError("AI-провайдер не вернул структурированный результат", request_id=request_id)
+        if not isinstance(message, dict) or not str(message.get("content") or "").strip():
             return AIProviderError("AI-провайдер вернул пустой результат", request_id=request_id)
         return None
 
@@ -154,17 +158,11 @@ class DeepSeekGateway:
                 last_failure = None
                 break
             last_failure = failure
-            snippet = ""
-            if data is not None:
-                try:
-                    snippet = str((data.get("choices") or [{}])[0].get("message") or "")[:300]
-                except (AttributeError, IndexError, TypeError):
-                    snippet = str(data)[:300]
             if attempt < max_attempts:
-                logger.warning("ai_request_retry %s", json.dumps({"request_id": local_request_id, "attempt": attempt, "reason": last_failure.error_type, "response_snippet": snippet}))
+                logger.warning("ai_request_retry %s", json.dumps({"request_id": local_request_id, "attempt": attempt, "reason": last_failure.error_type}))
                 time.sleep(0.5 * attempt)
                 continue
-            logger.error("ai_request_invalid_response %s", json.dumps({"request_id": local_request_id, "error_type": last_failure.error_type, "response_snippet": snippet}))
+            logger.error("ai_request_invalid_response %s", json.dumps({"request_id": local_request_id, "error_type": last_failure.error_type}))
         if last_failure is not None or data is None:
             failure = last_failure or AIProviderError("AI-провайдер вернул некорректную структуру результата", request_id=local_request_id, response_ms=response_ms)
             logger.warning("ai_request_failed %s", json.dumps({"request_id": failure.request_id, "error_type": failure.error_type, "response_ms": failure.response_ms}))
@@ -172,9 +170,7 @@ class DeepSeekGateway:
         try:
             result = self._parse_result(data, local_request_id, response_ms)
         except AIProviderError as exc:
-            choices = data.get("choices") or []
-            snippet = str((choices[0].get("message") or {}).get("content") or "")[:300]
-            logger.error("ai_request_invalid_response %s", json.dumps({"request_id": local_request_id, "error_type": exc.error_type, "response_snippet": snippet}))
+            logger.error("ai_request_invalid_response %s", json.dumps({"request_id": local_request_id, "error_type": exc.error_type}))
             logger.warning("ai_request_failed %s", json.dumps({"request_id": exc.request_id, "error_type": exc.error_type, "response_ms": exc.response_ms}))
             raise
 

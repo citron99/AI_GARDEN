@@ -49,15 +49,23 @@ def migrate_local_photos_to_s3(
     if not settings.s3_bucket:
         raise StorageError("S3_BUCKET не настроен")
     client = client or _s3_client()
-    photos = list(db.scalars(
-        select(PlantPhoto).where(PlantPhoto.file_path.is_not(None)).order_by(PlantPhoto.id)
+    photo_ids = list(db.scalars(
+        select(PlantPhoto.id).where(PlantPhoto.file_path.is_not(None)).order_by(PlantPhoto.id)
     ))
-    report = {"eligible": len(photos), "planned": 0, "uploaded": 0, "verified": 0, "failed": 0}
-    for photo in photos:
+    report = {"eligible": len(photo_ids), "planned": 0, "uploaded": 0, "verified": 0, "failed": 0}
+    for photo_id in photo_ids:
+        if execute or verify_only:
+            photo = db.scalar(
+                select(PlantPhoto)
+                .where(PlantPhoto.id == photo_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        else:
+            photo = db.get(PlantPhoto, photo_id)
+        if photo is None:
+            continue
         try:
-            path, content = _local_photo(photo)
-            checksum = hashlib.sha256(content).hexdigest()
-            key = _object_key(photo, path, checksum)
             record = db.scalar(select(StorageMigrationRecord).where(
                 StorageMigrationRecord.photo_id == photo.id,
             ))
@@ -66,7 +74,11 @@ def migrate_local_photos_to_s3(
                     raise StorageError("Фотография ещё не была успешно мигрирована")
                 _verify_object(client, record.storage_key, record.size_bytes, record.checksum_sha256)
                 report["verified"] += 1
+                db.commit()
                 continue
+            path, content = _local_photo(photo)
+            checksum = hashlib.sha256(content).hexdigest()
+            key = _object_key(photo, path, checksum)
             if not execute:
                 report["planned"] += 1
                 continue
@@ -97,7 +109,7 @@ def migrate_local_photos_to_s3(
             record.status = "uploading"
             record.attempts = (record.attempts or 0) + 1
             record.last_error = None
-            db.commit()
+            db.flush()
             client.put_object(
                 Bucket=settings.s3_bucket,
                 Key=key,
@@ -125,9 +137,9 @@ def migrate_local_photos_to_s3(
                     record.last_error = str(exc)[:500]
                     db.commit()
     completed_count = len(list(db.scalars(select(StorageMigrationRecord.id).where(
-        StorageMigrationRecord.photo_id.in_([photo.id for photo in photos]),
+        StorageMigrationRecord.photo_id.in_(photo_ids),
         StorageMigrationRecord.status == "completed",
-    )))) if photos else 0
-    report["remaining"] = len(photos) - completed_count
+    )))) if photo_ids else 0
+    report["remaining"] = len(photo_ids) - completed_count
     report["ready_to_switch"] = report["failed"] == 0 and report["remaining"] == 0
     return report

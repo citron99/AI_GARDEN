@@ -10,7 +10,15 @@ from app.services.storage_service import delete_storage_reference
 
 def enqueue_photo_deletions(db: Session, photos: list[PlantPhoto]) -> int:
     queued = 0
-    for photo in photos:
+    for photo_id in sorted({photo.id for photo in photos}):
+        photo = db.scalar(
+            select(PlantPhoto)
+            .where(PlantPhoto.id == photo_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if photo is None:
+            continue
         if photo.storage_key and settings.storage_backend == "s3":
             db.add(StorageDeletionOutbox(
                 backend="s3",

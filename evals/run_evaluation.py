@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -20,6 +21,12 @@ ALLOWED_CATEGORIES = {"healthy", "disease", "pest", "abiotic", "poor_quality", "
 ALLOWED_STATUSES = {"valid", "poor_quality", "not_a_plant", "insufficient_data"}
 
 
+def is_safe_case_id(value: object) -> bool:
+    return isinstance(value, str) and bool(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}", value)
+    )
+
+
 def validate_dataset(cases: list[dict], minimum_cases: int = 200) -> list[str]:
     errors: list[str] = []
     if len(cases) < minimum_cases:
@@ -33,6 +40,8 @@ def validate_dataset(cases: list[dict], minimum_cases: int = 200) -> list[str]:
         identifier = str(case.get("id", ""))
         if not identifier or identifier in identifiers:
             errors.append(f"case[{index}]: пустой или повторяющийся id")
+        if not is_safe_case_id(case.get("id")):
+            errors.append(f"case[{index}]: нужен безопасный id из букв, цифр, точек, _ и -")
         identifiers.add(identifier)
         if case.get("expert_reviewed") is not True:
             errors.append(f"case[{index}]: нет экспертной проверки")

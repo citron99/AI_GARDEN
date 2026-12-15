@@ -21,10 +21,13 @@ from app.models import (
     AIRequestLog,
     Diagnosis,
     DiagnosisJob,
+    Partner,
     PartnerInvoice,
+    PartnerInvoiceDelivery,
+    ProductLead,
     UserNotification,
 )
-from app.schemas import WeatherDailyRead, WeatherForecastRead, WeatherWarningRead
+from app.schemas import PartnerUpdate, WeatherDailyRead, WeatherForecastRead, WeatherWarningRead
 from app.services.photo_quota_service import reserve_photo_storage
 from app.services.weather_service import weather_service
 
@@ -339,6 +342,13 @@ def test_web_interface_and_security_headers(client):
     assert "/static/app.js" in page.text
     assert "/static/i18n.js" in page.text
     assert "default-src 'self'" in page.headers["content-security-policy"]
+    image_sources = next(
+        directive
+        for directive in page.headers["content-security-policy"].split("; ")
+        if directive.startswith("img-src ")
+    )
+    assert "https:" in image_sources
+    assert "http:" not in image_sources
     assert page.headers["x-frame-options"] == "DENY"
     assert page.headers["x-request-id"]
     assert client.get("/static/styles.css").status_code == 200
@@ -567,6 +577,48 @@ def test_care_journal_validates_time_and_amount(client):
         client.post(path, headers=headers, json={"event_type": "watering", "unit": "l"}).status_code
         == 422
     )
+
+
+def test_patch_rejects_null_for_nonnullable_care_and_reminder_fields(client):
+    plant, headers = create_plant(client)
+    event = client.post(
+        f"/api/v1/plants/{plant['id']}/care-events",
+        headers=headers,
+        json={"event_type": "watering", "occurred_at": "2026-07-12T08:30:00Z"},
+    ).json()
+    reminder = client.post(
+        f"/api/v1/plants/{plant['id']}/reminders",
+        headers=headers,
+        json={
+            "kind": "watering",
+            "title": "Полить",
+            "due_at": "2026-07-13T09:00:00Z",
+        },
+    ).json()
+
+    for path, fields in (
+        (f"/api/v1/care-events/{event['id']}", ("event_type", "occurred_at")),
+        (
+            f"/api/v1/reminders/{reminder['id']}",
+            ("kind", "title", "due_at", "timezone", "preferred_channel"),
+        ),
+    ):
+        for field in fields:
+            response = client.patch(path, headers=headers, json={field: None})
+            assert response.status_code == 422, (field, response.text)
+
+
+def test_partner_update_allows_clearing_nullable_legal_fields():
+    payload = PartnerUpdate.model_validate({
+        "legal_name": None,
+        "registration_number": None,
+        "vat_number": None,
+        "billing_address": None,
+        "billing_email": None,
+    })
+    assert payload.legal_name is None
+    with pytest.raises(ValueError, match="name cannot be null"):
+        PartnerUpdate.model_validate({"name": None})
 
 
 def test_reminders_calendar_completion_and_ownership(client):
@@ -1050,7 +1102,8 @@ def test_login_rate_limit(client, monkeypatch):
     payload = {"email": "rate-user@example.com", "password": "wrong-password"}
     assert client.post("/api/v1/auth/login", json=payload).status_code == 401
     assert client.post("/api/v1/auth/login", json=payload).status_code == 401
-    assert client.post("/api/v1/auth/login", json=payload).status_code == 429
+    normalized_variant = {"email": "  RATE-USER@example.com  ", "password": "wrong-password"}
+    assert client.post("/api/v1/auth/login", json=normalized_variant).status_code == 429
 
 
 def test_email_verification_and_password_reset_revoke_sessions(client):
@@ -1536,9 +1589,12 @@ def test_regulated_product_registry_invalidates_revoked_recommendations(client):
     rule_payload = {
         "product_id": product["id"],
         "crop_name": "tomato",
+        "plant_taxon_id": "solanum.lycopersicum",
         "problem_name": "late blight",
+        "problem_code": "care.water_stress",
         "safe_action": "Use only according to the approved label",
         "region_code": "LV",
+        "country_code": "LV",
         "expert_verified": True,
     }
     assert (
@@ -1581,6 +1637,20 @@ def test_regulated_product_registry_invalidates_revoked_recommendations(client):
     )
     assert imported.status_code == 200
     assert imported.json()["created"] == 1
+    invalid_dates = client.post(
+        "/api/v1/admin/regulated-products/import",
+        headers=admin_headers,
+        json={
+            **snapshot,
+            "records": [{
+                **snapshot["records"][0],
+                "registration_number": "VAAD-TEST-INVALID",
+                "valid_from": "2027-01-01",
+                "valid_until": "2026-12-31",
+            }],
+        },
+    )
+    assert invalid_dates.status_code == 422
     duplicated = client.post(
         "/api/v1/admin/regulated-products/import",
         headers=admin_headers,
@@ -1606,6 +1676,32 @@ def test_regulated_product_registry_invalidates_revoked_recommendations(client):
     assert created_rule.json()["registration_number"] == "VAAD-TEST-001"
     assert created_rule.json()["registration_country"] == "LV"
 
+    plant, regular_headers = create_plant(client, regular_headers)
+    photo_id = client.post(
+        f"/api/v1/plants/{plant['id']}/photos",
+        headers=regular_headers,
+        files=[("files", ("leaf.jpg", image_bytes(), "image/jpeg"))],
+    ).json()[0]["id"]
+    diagnosis = resolve_diagnosis_job(
+        client,
+        regular_headers,
+        client.post(
+            "/api/v1/diagnoses",
+            headers=regular_headers,
+            json={
+                "plant_id": plant["id"],
+                "symptoms": "Нижние листья начали желтеть неделю назад",
+                "damaged_part": "leaf",
+                "photo_ids": [photo_id],
+            },
+        ),
+    )
+    recommendations = client.get(
+        f"/api/v1/recommendations/{diagnosis.json()['id']}/products",
+        headers=regular_headers,
+    )
+    assert [item["id"] for item in recommendations.json()] == [product["id"]]
+
     snapshot["records"][0]["status"] = "revoked"
     revoked = client.post(
         "/api/v1/admin/regulated-products/import",
@@ -1620,6 +1716,62 @@ def test_regulated_product_registry_invalidates_revoked_recommendations(client):
     ).json()
     assert rules[0]["active"] is False
     assert rules[0]["expert_verified"] is False
+
+
+def test_future_registry_entry_cannot_activate_product_rule(client):
+    admin_headers = register(client, "future-registry-admin@example.com")
+    from app.admin_cli import set_admin
+
+    assert set_admin("future-registry-admin@example.com", True)
+    partner = client.post(
+        "/api/v1/admin/partners",
+        headers=admin_headers,
+        json={"name": "Future Partner", "website_url": "https://future.example.com"},
+    ).json()
+    product = client.post(
+        "/api/v1/admin/products",
+        headers=admin_headers,
+        json={
+            "partner_id": partner["id"],
+            "name": "Future protection product",
+            "category": "protection",
+            "product_url": "https://future.example.com/product",
+        },
+    ).json()
+    imported = client.post(
+        "/api/v1/admin/regulated-products/import",
+        headers=admin_headers,
+        json={
+            "source_name": "vaad",
+            "source_url": "https://registri.vaad.gov.lv/",
+            "source_version": "future",
+            "records": [{
+                "jurisdiction": "LV",
+                "registration_number": "VAAD-FUTURE-001",
+                "product_name": "Future protection product",
+                "status": "active",
+                "valid_from": "2099-01-01",
+            }],
+        },
+    )
+    assert imported.status_code == 200
+    registry = client.get(
+        "/api/v1/admin/regulated-products?jurisdiction=LV", headers=admin_headers
+    ).json()[0]
+    response = client.post(
+        "/api/v1/admin/product-recommendation-rules",
+        headers=admin_headers,
+        json={
+            "product_id": product["id"],
+            "registry_entry_id": registry["id"],
+            "crop_name": "*",
+            "problem_name": "*",
+            "safe_action": "Use only according to the approved label",
+            "region_code": "LV",
+            "expert_verified": True,
+        },
+    )
+    assert response.status_code == 422
 
 
 def test_partner_cabinet_isolated_products_leads_and_roles(client):
@@ -1807,6 +1959,60 @@ def test_partner_cabinet_isolated_products_leads_and_roles(client):
     assert deactivated_account.json() is None
 
 
+def test_fresh_sending_invoice_delivery_rejects_confirmed_resend(client, monkeypatch):
+    import app.routers.partner_admin as partner_admin_module
+
+    admin_headers = register(client, "fresh-sending-admin@example.com")
+    from app.admin_cli import set_admin
+
+    assert set_admin("fresh-sending-admin@example.com", True)
+    admin_id = client.get("/api/v1/users/me", headers=admin_headers).json()["id"]
+    now = datetime.now(UTC)
+    with SessionLocal() as db:
+        partner = Partner(name="Fresh sending partner", website_url="https://fresh.example.com")
+        db.add(partner)
+        db.flush()
+        invoice = PartnerInvoice(
+            invoice_number="AG-2026-FRESH01",
+            partner_id=partner.id,
+            period_start=now.date().replace(day=1),
+            period_end=now.date().replace(day=1) + timedelta(days=30),
+            due_at=now + timedelta(days=14),
+            status="issued",
+            customer_snapshot={"email": "billing@fresh.example.com"},
+        )
+        db.add(invoice)
+        db.flush()
+        db.add(PartnerInvoiceDelivery(
+            invoice_id=invoice.id,
+            requested_by_admin_id=admin_id,
+            attempt_number=1,
+            recipient="billing@fresh.example.com",
+            status="sending",
+            created_at=now,
+        ))
+        db.commit()
+        invoice_id = invoice.id
+
+    monkeypatch.setattr(
+        partner_admin_module, "load_verified_invoice_pdf",
+        lambda invoice, settings: b"%PDF-test",
+    )
+    dispatched = []
+    monkeypatch.setattr(
+        partner_admin_module, "dispatch_invoice_delivery", dispatched.append
+    )
+    response = client.post(
+        f"/api/v1/admin/partner-invoices/{invoice_id}/send",
+        headers=admin_headers,
+        json={"confirm_resend": True},
+    )
+    assert response.status_code == 409
+    assert dispatched == []
+    with SessionLocal() as db:
+        assert db.query(PartnerInvoiceDelivery).count() == 1
+
+
 def test_partner_conversion_review_attribution_and_invoice(client):
     admin_headers = register(client, "b2b-admin@example.com")
     from app.admin_cli import set_admin
@@ -1890,6 +2096,10 @@ def test_partner_conversion_review_attribution_and_invoice(client):
     assert overview["pending_conversion_claims"] == 0
     assert overview["confirmed_conversions"] == 1
     assert overview["uninvoiced_amount_cents"] == 250
+    with SessionLocal() as db:
+        stored_lead = db.get(ProductLead, lead["id"])
+        stored_lead.confirmed_at = datetime.now(UTC) - timedelta(days=45)
+        db.commit()
 
     today = datetime.now(UTC).date()
     period_start = today.replace(day=1)

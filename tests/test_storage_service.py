@@ -1,4 +1,7 @@
 from io import BytesIO
+from pathlib import Path
+
+import pytest
 
 from app.config import settings
 from app.models import PlantPhoto
@@ -40,3 +43,21 @@ def test_s3_storage_is_private_and_uses_short_presigned_urls(monkeypatch):
     assert calls[-1][1]["expires"] == 300
     storage_service.delete_photo(photo)
     assert calls[-1][0] == "delete"
+
+
+def test_local_delete_normalizes_os_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "upload_dir", tmp_path)
+    path = tmp_path / "1" / "photo.jpg"
+    path.parent.mkdir()
+    path.write_bytes(b"photo")
+    photo = PlantPhoto(plant_id=1, file_path=str(path), content_type="image/jpeg")
+
+    def fail_unlink(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("locked")
+        return original_unlink(self, *args, **kwargs)
+
+    original_unlink = Path.unlink
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(storage_service.StorageError, match="удалить"):
+        storage_service.delete_photo(photo)

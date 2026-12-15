@@ -28,9 +28,13 @@ MANIFEST_NAME = "RELEASE_MANIFEST.sha256"
 
 def _is_included(path: Path, source: Path) -> bool:
     relative = path.relative_to(source)
+    if path.is_symlink():
+        return False
     if any(part in EXCLUDED_DIRECTORIES for part in relative.parts):
         return False
     if path.name in EXCLUDED_NAMES or path.name == MANIFEST_NAME:
+        return False
+    if path.name.startswith(".env.") and path.name != ".env.example":
         return False
     return path.suffix.lower() not in EXCLUDED_SUFFIXES
 

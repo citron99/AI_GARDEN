@@ -17,6 +17,11 @@ process.env.no_proxy = process.env.NO_PROXY;
 const e2eStateDir = path.join(os.tmpdir(), `ai-garden-e2e-${process.pid}`);
 fs.mkdirSync(e2eStateDir, { recursive: true });
 const e2eDatabasePath = path.join(e2eStateDir, "gardener.db").replaceAll("\\", "/");
+const python = process.env.E2E_PYTHON || path.join(
+  __dirname,
+  ".venv",
+  process.platform === "win32" ? "Scripts/python.exe" : "bin/python",
+);
 
 module.exports = defineConfig({
   testDir: "./e2e",
@@ -35,7 +40,7 @@ module.exports = defineConfig({
     { name: "mobile-chrome", use: { ...devices["Pixel 5"] } },
   ],
   webServer: {
-    command: "python -m alembic upgrade head && python -m uvicorn app.main:app --host 127.0.0.1 --port 18001",
+    command: `"${python}" -m alembic upgrade head && "${python}" -m uvicorn app.main:app --host 127.0.0.1 --port 18001`,
     url: "http://127.0.0.1:18001/health",
     timeout: 120_000,
     reuseExistingServer: !process.env.CI,

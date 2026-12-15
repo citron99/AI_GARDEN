@@ -1,8 +1,10 @@
 import base64
+import logging
 from io import BytesIO
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from PIL import Image
 from pydantic import ValidationError
 
@@ -449,6 +451,9 @@ def test_production_requires_protected_metrics(monkeypatch):
 
 def _configure_valid_production_without_invoicing(monkeypatch):
     monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(
+        settings, "database_url", "postgresql+psycopg://gardener@db/gardener"
+    )
     monkeypatch.setattr(settings, "ai_provider", "openai")
     monkeypatch.setattr(settings, "openai_api_key", "live-provider-key")
     monkeypatch.setattr(
@@ -480,6 +485,14 @@ def _configure_valid_production_without_invoicing(monkeypatch):
     monkeypatch.setattr(settings, "alert_webhook_url", None)
     monkeypatch.setattr(settings, "billing_provider", "disabled")
     monkeypatch.setattr(settings, "b2b_invoicing_enabled", False)
+
+
+def test_production_rejects_sqlite(monkeypatch):
+    _configure_valid_production_without_invoicing(monkeypatch)
+    monkeypatch.setattr(settings, "database_url", "sqlite:///production.db")
+
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        validate_runtime_settings()
 
 
 def test_production_core_mode_does_not_require_invoice_details(monkeypatch):
@@ -663,6 +676,24 @@ def test_gemini_provider_maps_timeout_and_transport_errors(tmp_path, monkeypatch
         raise AssertionError("Transport error was not classified")
 
 
+def test_gemini_provider_classifies_malformed_json_as_provider_error(tmp_path, monkeypatch):
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            raise ValueError("malformed JSON")
+
+    plant, photo, request = _gemini_fixture(tmp_path, monkeypatch)
+    gateway = _gemini_gateway(lambda url, headers=None, json=None: FakeResponse())
+
+    try:
+        gateway.analyze(plant, request, [photo])
+    except AIProviderError as exc:
+        assert exc.error_type == "provider_error"
+    else:
+        raise AssertionError("Malformed Gemini JSON was not classified as AIProviderError")
+
+
 def test_gemini_factory_requires_api_key(monkeypatch):
     monkeypatch.setattr(settings, "gemini_api_key", None)
     try:
@@ -745,6 +776,40 @@ def test_deepseek_provider_error_classification_has_distinct_http_statuses():
         classified = DeepSeekGateway._classify_status(source_status, "request_test", 123)
         assert classified.http_status == status
         assert classified.error_type == error_type
+
+
+def test_deepseek_provider_rejects_non_object_choices():
+    failure = DeepSeekGateway._validate_response({"choices": [None]}, "request_test")
+
+    assert isinstance(failure, AIProviderError)
+
+
+def test_deepseek_provider_does_not_log_response_content(tmp_path, monkeypatch, caplog):
+    marker = "PRIVATE_SYMPTOM_MARKER"
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": marker},
+                }],
+            }
+
+    plant, photo, request = _gemini_fixture(tmp_path, monkeypatch)
+    gateway = _deepseek_gateway(lambda url, headers=None, json=None: FakeResponse())
+
+    with caplog.at_level(logging.ERROR):
+        try:
+            gateway.analyze(plant, request, [photo])
+        except AIProviderError:
+            pass
+        else:
+            raise AssertionError("Invalid diagnosis JSON was accepted")
+
+    assert marker not in caplog.text
 
 
 def test_deepseek_provider_maps_timeout_and_transport_errors(tmp_path, monkeypatch):

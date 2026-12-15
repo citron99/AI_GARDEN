@@ -63,7 +63,7 @@ def consume_link_code(
     if not token:
         return None
     user = db.get(User, token.user_id)
-    if not user:
+    if not user or user.is_blocked:
         return None
     by_chat = db.scalar(select(TelegramAccount).where(TelegramAccount.chat_id == chat_id))
     by_user = db.scalar(select(TelegramAccount).where(TelegramAccount.user_id == user.id))
@@ -183,8 +183,15 @@ def process_command(
             "lv": "Kods nav derīgs vai ir beidzies. Izveidojiet jaunu kodu AI Garden.",
             "en": "The code is invalid or expired. Create a new code in AI Garden.",
         }[requested_language]
-    account = db.scalar(select(TelegramAccount).where(
-        TelegramAccount.chat_id == chat_id, TelegramAccount.active.is_(True)))
+    account = db.scalar(
+        select(TelegramAccount)
+        .join(User, User.id == TelegramAccount.user_id)
+        .where(
+            TelegramAccount.chat_id == chat_id,
+            TelegramAccount.active.is_(True),
+            User.is_blocked.is_(False),
+        )
+    )
     language = _language(account)
     if not account:
         fallback_language = (language_code or "ru").split("-", 1)[0].lower()

@@ -235,6 +235,9 @@ def delete_storage_reference(
             path.relative_to(settings.upload_dir.resolve())
         except ValueError:
             raise StorageError("Некорректный путь фотографии")
-        path.unlink(missing_ok=True)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise StorageError("Не удалось удалить фотографию") from exc
         with contextlib.suppress(OSError):
             path.parent.rmdir()

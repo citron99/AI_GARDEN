@@ -152,16 +152,12 @@ def build_account_export(user: User, db: Session) -> dict:
     )
     subscription = db.scalar(select(Subscription).where(Subscription.user_id == user.id))
     telegram_account = db.scalar(select(TelegramAccount).where(TelegramAccount.user_id == user.id))
-    telegram_updates = (
-        list(
-            db.scalars(
-                select(TelegramUpdate)
-                .where(TelegramUpdate.chat_id == telegram_account.chat_id)
-                .order_by(TelegramUpdate.id)
-            )
+    telegram_updates = list(
+        db.scalars(
+            select(TelegramUpdate)
+            .where(TelegramUpdate.user_id == user.id)
+            .order_by(TelegramUpdate.id)
         )
-        if telegram_account
-        else []
     )
     commercial_interactions = list(
         db.scalars(

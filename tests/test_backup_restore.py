@@ -1,10 +1,12 @@
 import json
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from scripts import backup_restore
 from scripts.backup_restore import (
     audit_s3_bucket,
     create_postgres_backup,
@@ -92,12 +94,66 @@ def test_restore_uses_safe_pg_restore_arguments(tmp_path, monkeypatch):
         confirm_target="db:5432/gardener",
     )
     command, environment = calls[-1]
-    assert command[:6] == [
-        "pg_restore", "--clean", "--if-exists", "--no-owner", "--no-acl", "--exit-on-error",
+    assert command[:7] == [
+        "pg_restore", "--clean", "--if-exists", "--no-owner", "--no-acl",
+        "--exit-on-error", "--single-transaction",
     ]
     assert "private-password" not in " ".join(command)
     assert environment["PGPASSWORD"] == "private-password"
     assert metadata["sha256"] == verify_postgres_backup(backup)["sha256"]
+
+
+def test_postgres_tools_preserve_tls_and_connection_query_parameters(
+    tmp_path, monkeypatch
+):
+    calls = []
+
+    def fake_run(command, *, check, env):
+        calls.append((command, env))
+        if "--file" in command:
+            _write_backup_file(command[command.index("--file") + 1])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("PGSSLMODE", "disable")
+    database_url = (
+        "postgresql+psycopg://gardener:private-password@db:5432/gardener"
+        "?sslmode=require&connect_timeout=7&application_name=ai-garden-backup"
+    )
+    backup, _manifest = create_postgres_backup(database_url, tmp_path)
+    restore_postgres_backup(
+        database_url,
+        backup,
+        confirm_target="db:5432/gardener",
+    )
+
+    for _command, environment in calls:
+        assert environment["PGSSLMODE"] == "require"
+        assert environment["PGCONNECT_TIMEOUT"] == "7"
+        assert environment["PGAPPNAME"] == "ai-garden-backup"
+
+
+def test_cli_rejects_secret_bearing_database_url_argument(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "backup_restore",
+            "postgres-backup",
+            "--database-url",
+            DATABASE_URL,
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    monkeypatch.setattr(
+        backup_restore,
+        "create_postgres_backup",
+        lambda *_args, **_kwargs: pytest.fail("secret CLI URL must be rejected"),
+    )
+    with pytest.raises(SystemExit) as error:
+        backup_restore.main()
+    assert error.value.code == 2
 
 
 class HealthyS3:

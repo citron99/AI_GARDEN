@@ -22,7 +22,7 @@ def seed_demo_users() -> dict[str, str]:
 
     Возвращает словарь email → password для вывода в консоль.
     """
-    if settings.environment == "production":
+    if settings.environment.strip().casefold() == "production":
         raise RuntimeError("Demo users must never be seeded in production")
 
     now = datetime.now(UTC)

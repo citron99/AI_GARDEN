@@ -20,13 +20,14 @@ logger = logging.getLogger(__name__)
 def process_invoice_delivery(delivery_id: int) -> str | None:
     """Claim and deliver one invoice exactly once per persisted attempt."""
     with SessionLocal() as db:
+        claimed_at = datetime.now(UTC)
         claimed = db.execute(
             update(PartnerInvoiceDelivery)
             .where(
                 PartnerInvoiceDelivery.id == delivery_id,
                 PartnerInvoiceDelivery.status == "pending",
             )
-            .values(status="sending", error_type=None)
+            .values(status="sending", error_type=None, sending_started_at=claimed_at)
         )
         if claimed.rowcount != 1:
             db.rollback()
@@ -41,6 +42,8 @@ def process_invoice_delivery(delivery_id: int) -> str | None:
             invoice = db.get(PartnerInvoice, delivery.invoice_id)
             if not invoice:
                 raise InvoiceDocumentError("Счёт для отправки не найден")
+            if invoice.status == "void":
+                raise InvoiceDocumentError("Аннулированный счёт отправлять нельзя")
             document = load_verified_invoice_pdf(invoice, settings)
             final_status = send_invoice_email(invoice, document, settings)
             invoice_id = invoice.id
@@ -130,7 +133,7 @@ def mark_stale_invoice_deliveries_unknown(*, limit: int = 100) -> int:
                 select(PartnerInvoiceDelivery.id)
                 .where(
                     PartnerInvoiceDelivery.status == "sending",
-                    PartnerInvoiceDelivery.created_at <= cutoff,
+                    PartnerInvoiceDelivery.sending_started_at <= cutoff,
                 )
                 .order_by(PartnerInvoiceDelivery.id)
                 .limit(limit)

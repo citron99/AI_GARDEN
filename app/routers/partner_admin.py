@@ -376,6 +376,7 @@ def create_product_recommendation_rule(
         )
     if registration and (
         registration.status != "active"
+        or (registration.valid_from and registration.valid_from > date.today())
         or (registration.valid_until and registration.valid_until < date.today())
     ):
         raise HTTPException(422, "Регистрация товара не действует")
@@ -731,9 +732,6 @@ def create_partner_invoice(
     )
     if overlapping:
         raise HTTPException(409, "За пересекающийся период уже существует счёт")
-    start = datetime.combine(
-        payload.period_start, datetime.min.time(), tzinfo=UTC
-    )
     end = datetime.combine(payload.period_end, datetime.min.time(), tzinfo=UTC)
     leads = list(
         db.scalars(
@@ -743,7 +741,6 @@ def create_partner_invoice(
                 Product.partner_id == partner_id,
                 ProductLead.status == "confirmed",
                 ProductLead.invoice_id.is_(None),
-                ProductLead.confirmed_at >= start,
                 ProductLead.confirmed_at < end,
             )
             .with_for_update()
@@ -930,24 +927,26 @@ def send_partner_invoice(
         .limit(1)
     )
     now = datetime.now(UTC)
-    latest_created_at = latest.created_at if latest else None
-    if latest_created_at and latest_created_at.tzinfo is None:
-        latest_created_at = latest_created_at.replace(tzinfo=UTC)
-    pending_is_fresh = bool(
+    latest_started_at = latest.created_at if latest else None
+    if latest and latest.status == "sending":
+        latest_started_at = latest.sending_started_at or latest.created_at
+    if latest_started_at and latest_started_at.tzinfo is None:
+        latest_started_at = latest_started_at.replace(tzinfo=UTC)
+    active_is_fresh = bool(
         latest
-        and latest.status == "pending"
-        and latest_created_at
-        and now - latest_created_at < timedelta(minutes=15)
+        and latest.status in {"pending", "sending"}
+        and latest_started_at
+        and now - latest_started_at < timedelta(minutes=15)
     )
-    if pending_is_fresh:
+    if active_is_fresh:
         raise HTTPException(409, "Отправка счёта уже выполняется")
     if (
         latest
-        and latest.status in {"pending", "sent", "logged", "unknown"}
+        and latest.status in {"pending", "sending", "sent", "logged", "unknown"}
         and not payload.confirm_resend
     ):
         raise HTTPException(409, "Счёт уже отправлялся; подтвердите повторную отправку")
-    if latest and latest.status == "pending":
+    if latest and latest.status in {"pending", "sending"}:
         latest.status = "unknown"
         latest.error_type = "DeliveryStateUnknown"
         latest.completed_at = now

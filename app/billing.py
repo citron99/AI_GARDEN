@@ -1,7 +1,8 @@
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -80,9 +81,21 @@ def checkout(
 ) -> dict:
     if not _billing_enabled():
         raise HTTPException(503, "Оплата пока не подключена")
-    subscription = db.scalar(select(Subscription).where(Subscription.user_id == user.id))
+    locked_user = db.scalar(select(User).where(User.id == user.id).with_for_update())
+    if locked_user is None:
+        raise HTTPException(401, "Пользователь не найден")
+    user = locked_user
+    subscription = db.scalar(
+        select(Subscription).where(Subscription.user_id == user.id).with_for_update()
+    )
     if subscription and subscription.status in {"active", "trialing"}:
         raise HTTPException(409, "Подписка уже активна; используйте управление подпиской")
+    if subscription is None:
+        subscription = Subscription(user_id=user.id, plan="pro", provider="stripe", status="pending")
+        db.add(subscription)
+    if not subscription.checkout_idempotency_key:
+        subscription.checkout_idempotency_key = f"checkout-{user.id}-{uuid4()}"
+    db.commit()
     try:
         return {"url": create_checkout_session(user, subscription)}
     except BillingProviderError as exc:
@@ -116,18 +129,18 @@ async def stripe_webhook(
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit() and int(content_length) > settings.stripe_webhook_max_bytes:
         raise HTTPException(413, "Webhook слишком большой")
-    raw_body = await request.body()
-    if len(raw_body) > settings.stripe_webhook_max_bytes:
-        raise HTTPException(413, "Webhook слишком большой")
+    raw_body = bytearray()
+    async for chunk in request.stream():
+        if len(raw_body) + len(chunk) > settings.stripe_webhook_max_bytes:
+            raise HTTPException(413, "Webhook слишком большой")
+        raw_body.extend(chunk)
+    payload_bytes = bytes(raw_body)
     # Синхронные БД- и HTTP-вызовы уводим из event loop: подпись проверяется
     # и событие обрабатывается в рабочем потоке FastAPI.
     try:
-        accepted = await run_in_threadpool(_process_webhook, db, raw_body, stripe_signature)
+        accepted = await run_in_threadpool(_process_webhook, db, payload_bytes, stripe_signature)
     except BillingProviderError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except IntegrityError:
-        db.rollback()
-        accepted = False
     return {"received": True, "new_event": accepted}
 
 

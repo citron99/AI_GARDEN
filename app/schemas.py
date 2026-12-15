@@ -114,9 +114,12 @@ class CareEventUpdate(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def require_changes(self):
+    def require_changes_and_required_values(self):
         if not self.model_fields_set:
             raise ValueError("at least one field is required")
+        for field in ("event_type", "occurred_at"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
         return self
 
 
@@ -209,9 +212,12 @@ class ReminderUpdate(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def require_changes(self):
+    def require_changes_and_required_values(self):
         if not self.model_fields_set:
             raise ValueError("at least one field is required")
+        for field in ("kind", "title", "due_at", "timezone", "preferred_channel"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
         controls = sum(
             value is not None
             for value in (
@@ -569,11 +575,6 @@ class PartnerUpdate(BaseModel):
             "monthly_fee_cents",
             "confirmed_lead_price_cents",
             "billing_currency",
-            "legal_name",
-            "registration_number",
-            "vat_number",
-            "billing_address",
-            "billing_email",
         ):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} cannot be null")
@@ -861,6 +862,12 @@ class RegulatedProductRegistrationUpsert(BaseModel):
     status: Literal["active", "expired", "suspended", "revoked", "not_listed"]
     valid_from: date | None = None
     valid_until: date | None = None
+
+    @model_validator(mode="after")
+    def validate_registration_dates(self):
+        if self.valid_from and self.valid_until and self.valid_from > self.valid_until:
+            raise ValueError("valid_from must not be after valid_until")
+        return self
 
 
 class RegistrationSnapshotImport(BaseModel):

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user
 from app.config import settings
 from app.database import get_db
-from app.models import TelegramUpdate, User
+from app.models import TelegramAccount, TelegramUpdate, User
 from app.schemas import TelegramLinkRead, TelegramStatusRead
 from app.services.telegram_service import (
     TelegramServiceError,
@@ -96,6 +96,18 @@ def _process_update(db: Session, update_payload: dict, update_id: int) -> dict:
     if existing:
         if existing.sent or not existing.response_text or existing.chat_id is None:
             return {"received": True, "new_update": False}
+        account = db.scalar(
+            select(TelegramAccount)
+            .join(User, User.id == TelegramAccount.user_id)
+            .where(
+                TelegramAccount.chat_id == existing.chat_id,
+                TelegramAccount.user_id == existing.user_id,
+                TelegramAccount.active.is_(True),
+                User.is_blocked.is_(False),
+            )
+        )
+        if not account:
+            return {"received": True, "new_update": False}
         try:
             send_message(existing.chat_id, existing.response_text)
         except TelegramServiceError as exc:
@@ -122,8 +134,17 @@ def _process_update(db: Session, update_payload: dict, update_id: int) -> dict:
                 sender.get("language_code") if isinstance(sender.get("language_code"), str) else None,
             )
             sent = False
+    owner_id = None
+    if chat_id is not None:
+        owner_id = db.scalar(
+            select(TelegramAccount.user_id).where(
+                TelegramAccount.chat_id == chat_id,
+                TelegramAccount.active.is_(True),
+            )
+        )
     record = TelegramUpdate(
         update_id=update_id,
+        user_id=owner_id,
         chat_id=chat_id,
         response_text=response_text,
         sent=sent,

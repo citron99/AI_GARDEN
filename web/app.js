@@ -1,5 +1,5 @@
 const state = {
-  token: sessionStorage.getItem("aiGardenToken"),
+  token: null,
   profile: null,
   partnerAccount: null,
   partnerCommerceEnabled: true,
@@ -16,6 +16,16 @@ const state = {
   dashboardWidgets: {},
 };
 let refreshPromise = null;
+let sessionGeneration = 0;
+let plantGeneration = 0;
+
+function releaseObjectUrls() {
+  state.objectUrls.splice(0).forEach((url) => URL.revokeObjectURL(url));
+}
+
+function isCurrentPlant(plantId, generation) {
+  return generation === plantGeneration && state.selectedPlant?.id === plantId;
+}
 
 const DASHBOARD_WIDGETS = ["weather", "diagnosis", "result", "care", "reminders", "history"];
 
@@ -30,6 +40,7 @@ const authView = byId("authView");
 const appView = byId("appView");
 const authError = byId("authError");
 const toast = byId("toast");
+let toastTimer = null;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -38,10 +49,18 @@ function element(tag, className, text) {
   return node;
 }
 
+function userElement(tag, className, text) {
+  const node = element(tag, className);
+  node.translate = false;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
 function showToast(message) {
+  window.clearTimeout(toastTimer);
   toast.textContent = message;
   toast.classList.remove("hidden");
-  window.setTimeout(() => toast.classList.add("hidden"), 3500);
+  toastTimer = window.setTimeout(() => toast.classList.add("hidden"), 3500);
 }
 
 function dashboardStorageKey() {
@@ -99,11 +118,13 @@ function closeDashboardSettings() {
 
 const wait = (milliseconds) => new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 
-async function waitForDiagnosisJob(initialJob, statusNode) {
+async function waitForDiagnosisJob(initialJob, statusNode, generation = plantGeneration) {
   let job = initialJob;
   for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (generation !== plantGeneration) return null;
     if (job.status === "succeeded" && job.diagnosis_id) {
-      return api(`/api/v1/diagnoses/${job.diagnosis_id}`);
+      const diagnosis = await api(`/api/v1/diagnoses/${job.diagnosis_id}`);
+      return generation === plantGeneration ? diagnosis : null;
     }
     if (job.status === "failed") {
       throw new Error(job.error_message || "Не удалось завершить фоновый анализ");
@@ -112,6 +133,7 @@ async function waitForDiagnosisJob(initialJob, statusNode) {
       ? "AI анализирует фотографии…"
       : "Диагностика ожидает свободный worker…";
     await wait(2000);
+    if (generation !== plantGeneration) return null;
     job = await api(`/api/v1/diagnosis-jobs/${job.id}`);
   }
   throw new Error("Диагностика выполняется дольше ожидаемого. Результат останется в истории.");
@@ -119,6 +141,7 @@ async function waitForDiagnosisJob(initialJob, statusNode) {
 
 async function refreshAccessToken() {
   if (!refreshPromise) {
+    const generation = sessionGeneration;
     refreshPromise = fetch("/api/v1/auth/refresh", {
       method: "POST",
       headers: { "Accept-Language": window.I18N?.getLanguage() || "ru" },
@@ -126,6 +149,7 @@ async function refreshAccessToken() {
     }).then(async (response) => {
       if (!response.ok) throw new Error("Сессия истекла");
       const pair = await response.json();
+      if (generation !== sessionGeneration) throw new Error("Сессия истекла");
       setSession(pair.access_token);
       return pair.access_token;
     }).finally(() => { refreshPromise = null; });
@@ -194,18 +218,56 @@ async function downloadAuthenticatedFile(path, fallbackName, allowRefresh = true
 
 function setSession(token) {
   state.token = token;
-  sessionStorage.setItem("aiGardenToken", token);
 }
 
 function clearSession() {
+  sessionGeneration += 1;
+  plantGeneration += 1;
   state.token = null;
   state.profile = null;
   state.partnerAccount = null;
+  state.gardens = [];
+  state.plants = [];
+  state.selectedGardenId = null;
+  state.selectedPlant = null;
+  state.editingGardenId = null;
+  state.editingPlantId = null;
+  state.pendingPlantAfterGarden = false;
+  state.dashboardWidgets = {};
   sessionStorage.removeItem("aiGardenToken");
+  document.cookie = "ai_garden_session=; Max-Age=0; Path=/; SameSite=Lax";
+  releaseObjectUrls();
+  document.querySelectorAll("#appView form").forEach((form) => form.reset());
+  [
+    "gardenList", "plantList", "calendarList", "adminMetrics", "qualityKpis",
+    "qualitySignals", "qualityRegressions", "qualitySlices", "qualityTrend",
+    "adminUsers", "adminJobs", "adminRequests", "adminPartnersList", "adminProducts",
+    "adminRegistry", "adminRules", "adminLeads", "adminInvoices", "adminPayments",
+    "adminPartnerMembers", "adminProductPartner", "adminRuleProduct", "adminRuleRegistry",
+    "adminMemberPartner", "adminInvoicePartner", "partnerMetrics", "partnerProducts",
+    "partnerLeads", "partnerInvoices", "billingPlans", "notificationList", "weatherDaily",
+    "weatherWarnings", "careEventList", "reminderList", "resultPanel", "historyList",
+    "photoPreview", "telegramLinkResult",
+  ].forEach((id) => byId(id).replaceChildren());
+  [
+    "plantTitle", "plantDescription", "weatherStatus", "diagnosisMessage", "qualityScore",
+    "qualityEvidence", "adminStatus", "adminPaymentImportResult", "adminRegistryResult",
+    "partnerTitle", "partnerStatus", "billingStatus", "telegramTitle", "telegramStatus",
+  ].forEach((id) => { byId(id).textContent = ""; });
+  byId("gardenForm").classList.add("hidden");
+  byId("plantForm").classList.add("hidden");
+  byId("diagnosisMessage").classList.add("hidden");
+  dashboardBackgroundStates.forEach(({ node, inert }) => { node.inert = inert; });
+  dashboardBackgroundStates = [];
+  showEmptyState();
   appView.classList.add("hidden");
   authView.classList.remove("hidden");
+  authError.classList.add("hidden");
+  window.clearTimeout(toastTimer);
+  toast.classList.add("hidden");
   byId("logoutButton").classList.add("hidden");
-  byId("demoLoginButton").classList.toggle("hidden", Boolean(state.token));
+  byId("demoLoginButton").disabled = false;
+  byId("demoLoginButton").classList.toggle("hidden", !state.demoLoginEnabled);
   byId("adminButton").classList.add("hidden");
   byId("partnerButton").classList.add("hidden");
   byId("billingButton").classList.add("hidden");
@@ -254,38 +316,49 @@ async function authenticate(path, payload) {
 }
 
 async function enterApplication() {
+  const generation = sessionGeneration;
   try {
-    state.profile = await api("/api/v1/users/me");
-    window.I18N?.setLanguage(state.profile.language);
-    byId("languageSelect").value = state.profile.language;
-    state.partnerAccount = state.partnerCommerceEnabled
+    const profile = await api("/api/v1/users/me");
+    if (generation !== sessionGeneration) return;
+    state.profile = profile;
+    window.I18N?.setLanguage(profile.language);
+    byId("languageSelect").value = profile.language;
+    const partnerAccount = state.partnerCommerceEnabled
       ? await api("/api/v1/partner/me")
       : null;
+    if (generation !== sessionGeneration) return;
+    state.partnerAccount = partnerAccount;
     authView.classList.add("hidden");
     appView.classList.remove("hidden");
     byId("logoutButton").classList.remove("hidden");
     byId("demoLoginButton").classList.add("hidden");
-    byId("adminButton").classList.toggle("hidden", !state.profile.is_admin);
-    byId("partnerButton").classList.toggle("hidden", !state.partnerAccount);
+    byId("adminButton").classList.toggle("hidden", !profile.is_admin);
+    byId("partnerButton").classList.toggle("hidden", !partnerAccount);
     byId("billingButton").classList.remove("hidden");
     byId("telegramButton").classList.remove("hidden");
     byId("dashboardSettingsButton").classList.remove("hidden");
     loadDashboardPreferences();
-    await loadWorkspaceData();
+    await loadWorkspaceData(generation);
+    if (generation !== sessionGeneration) return;
     const billingResult = new URLSearchParams(window.location.search).get("billing");
     if (billingResult) {
       await showBillingView();
+      if (generation !== sessionGeneration) return;
       window.history.replaceState({}, "", window.location.pathname);
       showToast(billingResult === "success" ? "Платёж обрабатывается; статус обновится после подтверждения Stripe" : "Оплата отменена");
     }
   } catch (error) {
+    if (generation !== sessionGeneration) return;
     if (error.status === 401) clearSession();
     else showToast(error.message);
   }
 }
 
-async function loadWorkspaceData() {
-  [state.gardens, state.plants] = await Promise.all([api("/api/v1/gardens"), api("/api/v1/plants")]);
+async function loadWorkspaceData(generation = sessionGeneration) {
+  const [gardens, plants] = await Promise.all([api("/api/v1/gardens"), api("/api/v1/plants")]);
+  if (generation !== sessionGeneration) return;
+  state.gardens = gardens;
+  state.plants = plants;
   if (!state.selectedGardenId && state.gardens.length) state.selectedGardenId = state.gardens[0].id;
   renderGardens();
   renderPlants();
@@ -305,7 +378,12 @@ function renderGardens() {
   state.gardens.forEach((garden) => {
     const button = element("button", `nav-item${garden.id === state.selectedGardenId ? " active" : ""}`);
     button.type = "button";
-    button.append(element("strong", "", garden.name), element("small", "", garden.location || garden.kind));
+    button.append(
+      userElement("strong", "", garden.name),
+      garden.location
+        ? userElement("small", "", garden.location)
+        : element("small", "", { garden: "Сад", greenhouse: "Теплица", balcony: "Балкон", indoor: "Дом" }[garden.kind] || garden.kind),
+    );
     button.addEventListener("click", () => {
       state.selectedGardenId = garden.id;
       state.selectedPlant = null;
@@ -328,13 +406,19 @@ function renderPlants() {
   plants.forEach((plant) => {
     const button = element("button", `nav-item${state.selectedPlant?.id === plant.id ? " active" : ""}`);
     button.type = "button";
-    button.append(element("strong", "", plant.name), element("small", "", plant.species || plant.growing_place));
+    button.append(
+      userElement("strong", "", plant.name),
+      plant.species
+        ? userElement("small", "", plant.species)
+        : element("small", "", { greenhouse: "Теплица", open_ground: "Открытый грунт", indoor: "Дом", balcony: "Балкон" }[plant.growing_place] || plant.growing_place),
+    );
     button.addEventListener("click", () => selectPlant(plant));
     list.append(button);
   });
 }
 
 function showEmptyState() {
+  plantGeneration += 1;
   byId("adminWorkspace").classList.add("hidden");
   byId("partnerWorkspace").classList.add("hidden");
   byId("billingWorkspace").classList.add("hidden");
@@ -372,7 +456,17 @@ function openPlantForm(plant = null) {
 }
 
 async function selectPlant(plant) {
+  const generation = ++plantGeneration;
+  const plantId = plant.id;
   state.selectedPlant = plant;
+  releaseObjectUrls();
+  byId("diagnosisForm").reset();
+  [
+    "resultPanel", "historyList", "careEventList", "reminderList",
+    "weatherDaily", "weatherWarnings", "photoPreview",
+  ].forEach((id) => byId(id).replaceChildren());
+  byId("diagnosisMessage").textContent = "";
+  byId("diagnosisMessage").classList.add("hidden");
   renderPlants();
   byId("calendarWorkspace").classList.add("hidden");
   byId("adminWorkspace").classList.add("hidden");
@@ -385,7 +479,12 @@ async function selectPlant(plant) {
   byId("plantDescription").textContent = [plant.species, plant.region, plant.growing_place].filter(Boolean).join(" · ");
   if (!byId("careOccurredAt").value) byId("careOccurredAt").value = localDateTimeValue(new Date());
   if (!byId("reminderDueAt").value) byId("reminderDueAt").value = defaultReminderDate();
-  await Promise.all([loadHistory(), loadCareEvents(), loadReminders(), loadWeather()]);
+  await Promise.all([
+    loadHistory(plantId, generation),
+    loadCareEvents(plantId, generation),
+    loadReminders(plantId, generation),
+    loadWeather(plantId, generation),
+  ]);
 }
 
 function localDateTimeValue(date) {
@@ -437,11 +536,15 @@ function renderCalendar(items) {
     dayItems.forEach((item) => {
       const card = element("article", `calendar-item ${item.item_type}${item.severity ? ` ${item.severity}` : ""}`);
       const content = element("div");
-      content.append(element("div", "calendar-item-title", item.title));
+      content.append(userElement("div", "calendar-item-title", item.title));
       const place = item.plant_name || item.garden_name;
       const completed = item.completed && item.item_type === "reminder" ? " · выполнено" : "";
-      content.append(element("div", "calendar-item-meta", `${calendarTypeLabel(item)}${place ? ` · ${place}` : ""}${completed}`));
-      if (item.description) content.append(element("div", "calendar-item-meta", item.description));
+      const metadata = element("div", "calendar-item-meta");
+      metadata.append(element("span", "", calendarTypeLabel(item)));
+      if (place) metadata.append(userElement("span", "", ` · ${place}`));
+      if (completed) metadata.append(element("span", "", completed));
+      content.append(metadata);
+      if (item.description) content.append(userElement("div", "calendar-item-meta", item.description));
       card.append(content);
       itemList.append(card);
     });
@@ -451,6 +554,7 @@ function renderCalendar(items) {
 }
 
 async function loadCalendar() {
+  const generation = sessionGeneration;
   ensureCalendarRange();
   const status = byId("calendarStatus");
   const start = new Date(`${byId("calendarStart").value}T00:00:00`);
@@ -461,6 +565,7 @@ async function loadCalendar() {
   const params = new URLSearchParams({ start: start.toISOString(), end: end.toISOString(), include_weather: "true" });
   try {
     const items = await api(`/api/v1/calendar?${params}`);
+    if (generation !== sessionGeneration) return;
     renderCalendar(items);
     status.textContent = "Уход, сезонные работы, напоминания и погодные предупреждения";
   } catch (error) {
@@ -468,6 +573,7 @@ async function loadCalendar() {
       params.set("include_weather", "false");
       try {
         const items = await api(`/api/v1/calendar?${params}`);
+        if (generation !== sessionGeneration) return;
         renderCalendar(items);
         status.textContent = "Погода временно недоступна; показаны уход и напоминания.";
         status.className = "form-message";
@@ -476,6 +582,7 @@ async function loadCalendar() {
         error = fallbackError;
       }
     }
+    if (generation !== sessionGeneration) return;
     status.textContent = error.message;
     status.className = "form-message error";
   }
@@ -494,8 +601,9 @@ async function showCalendarView() {
   await loadCalendar();
 }
 
-function appendCell(row, value) {
-  row.append(element("td", "", value === null || value === undefined ? "—" : t(String(value))));
+function appendCell(row, value, translate = true) {
+  const text = value === null || value === undefined ? "—" : String(value);
+  row.append(translate ? element("td", "", text) : userElement("td", "", text));
 }
 
 function renderAdminOverview(overview) {
@@ -619,9 +727,9 @@ function renderAdminUsers(users) {
   body.replaceChildren();
   users.forEach((user) => {
     const row = element("tr");
-    appendCell(row, `${user.email}${user.is_admin ? " · admin" : ""}`);
-    appendCell(row, user.name);
-    appendCell(row, user.region);
+    appendCell(row, `${user.email}${user.is_admin ? " · admin" : ""}`, false);
+    appendCell(row, user.name, false);
+    appendCell(row, user.region, false);
     appendCell(row, user.gardens_count);
     appendCell(row, user.plants_count);
     appendCell(row, user.diagnoses_count);
@@ -701,8 +809,8 @@ function renderAdminCatalog(partners, products) {
 
   products.forEach((product) => {
     const row = element("tr");
-    appendCell(row, `${product.name}${product.sku ? ` · ${product.sku}` : ""}${product.price_cents === null ? "" : ` · ${formatProductPrice(product)}`}`);
-    appendCell(row, product.partner_name);
+    appendCell(row, `${product.name}${product.sku ? ` · ${product.sku}` : ""}${product.price_cents === null ? "" : ` · ${formatProductPrice(product)}`}`, false);
+    appendCell(row, product.partner_name, false);
     appendCell(row, product.category);
     appendCell(row, product.regions.length ? product.regions.join(", ") : "Все");
     const statusCell = element("td");
@@ -804,8 +912,8 @@ function renderAdminLeads(leads) {
   body.replaceChildren();
   leads.forEach((lead) => {
     const row = element("tr");
-    appendCell(row, lead.product_name);
-    appendCell(row, lead.partner_name);
+    appendCell(row, lead.product_name, false);
+    appendCell(row, lead.partner_name, false);
     appendCell(row, lead.source === "diagnosis" ? "Диагностика" : "Каталог");
     appendCell(row, lead.status);
     appendCell(row, lead.conversion_value_cents === null ? "—" : money(lead.conversion_value_cents));
@@ -1016,6 +1124,7 @@ function renderAdminMembers(partners, members) {
 
 async function loadAdmin() {
   if (!state.profile?.is_admin) return;
+  const generation = sessionGeneration;
   const status = byId("adminStatus");
   status.textContent = "Загружаем метрики…";
   status.className = "muted";
@@ -1051,6 +1160,7 @@ async function loadAdmin() {
         ]);
       }
     }
+    if (generation !== sessionGeneration) return;
     renderAdminOverview(overview);
     renderAdminUsers(users);
     renderAdminJobs(jobs);
@@ -1072,6 +1182,7 @@ async function loadAdmin() {
     byId("adminInvoiceForm").querySelector("button[type='submit']").disabled = !invoicePartner.options.length;
     status.textContent = `${t("Последнее обновление")}: ${new Date().toLocaleTimeString(uiLocale())}`;
   } catch (error) {
+    if (generation !== sessionGeneration) return;
     status.textContent = error.message;
     status.className = "form-message error";
   }
@@ -1115,7 +1226,7 @@ function renderPartnerProducts(products) {
   body.replaceChildren();
   products.forEach((product) => {
     const row = element("tr");
-    appendCell(row, `${product.name}${product.sku ? ` · ${product.sku}` : ""}${product.price_cents === null ? "" : ` · ${formatProductPrice(product)}`}`);
+    appendCell(row, `${product.name}${product.sku ? ` · ${product.sku}` : ""}${product.price_cents === null ? "" : ` · ${formatProductPrice(product)}`}`, false);
     appendCell(row, product.category);
     appendCell(row, product.regions.length ? product.regions.join(", ") : "Все");
     const status = element("td");
@@ -1147,7 +1258,7 @@ function renderPartnerLeads(leads) {
   body.replaceChildren();
   leads.forEach((lead) => {
     const row = element("tr");
-    appendCell(row, lead.product_name);
+    appendCell(row, lead.product_name, false);
     appendCell(row, lead.source === "diagnosis" ? "Диагностика" : "Каталог");
     appendCell(row, lead.status);
     appendCell(row, lead.conversion_value_cents === null ? "—" : money(lead.conversion_value_cents));
@@ -1231,6 +1342,8 @@ function renderPartnerInvoices(invoices) {
 
 async function loadPartner() {
   if (!state.partnerAccount) return;
+  const generation = sessionGeneration;
+  const partnerAccount = state.partnerAccount;
   const status = byId("partnerStatus");
   status.textContent = "Загружаем кабинет…";
   try {
@@ -1240,13 +1353,15 @@ async function loadPartner() {
       api("/api/v1/partner/leads?limit=100"),
       api("/api/v1/partner/invoices?limit=100"),
     ]);
+    if (generation !== sessionGeneration) return;
     renderPartnerOverview(overview);
     renderPartnerProducts(products);
     renderPartnerLeads(leads);
     renderPartnerInvoices(invoices);
-    byId("partnerProductForm").classList.toggle("hidden", !state.partnerAccount.can_manage_products);
-    status.textContent = `${t(state.partnerAccount.role)} · ${t("обновлено")} ${new Date().toLocaleTimeString(uiLocale())}`;
+    byId("partnerProductForm").classList.toggle("hidden", !partnerAccount.can_manage_products);
+    status.textContent = `${t(partnerAccount.role)} · ${t("обновлено")} ${new Date().toLocaleTimeString(uiLocale())}`;
   } catch (error) {
+    if (generation !== sessionGeneration) return;
     status.textContent = error.message;
     status.className = "form-message error";
   }
@@ -1292,7 +1407,7 @@ function renderBilling(plans, subscription) {
     const features = element("ul", "feature-list");
     plan.features.forEach((feature) => features.append(element("li", "", feature)));
     card.append(features);
-    if (plan.code === "pro" && subscription.plan !== "pro") {
+    if (plan.code === "pro" && !["active", "trialing"].includes(subscription.status)) {
       const checkout = element("button", "button primary", plan.checkout_available ? "Перейти к оплате" : "Оплата ещё не подключена");
       checkout.type = "button";
       checkout.disabled = !plan.checkout_available;
@@ -1320,6 +1435,7 @@ function renderBilling(plans, subscription) {
 }
 
 async function loadBilling() {
+  const generation = sessionGeneration;
   const status = byId("billingStatus");
   status.textContent = "Загружаем тарифы…";
   status.className = "muted";
@@ -1328,8 +1444,10 @@ async function loadBilling() {
       api("/api/v1/billing/plans"),
       api("/api/v1/billing/subscription"),
     ]);
+    if (generation !== sessionGeneration) return;
     renderBilling(plans, subscription);
   } catch (error) {
+    if (generation !== sessionGeneration) return;
     status.textContent = error.message;
     status.className = "form-message error";
   }
@@ -1366,23 +1484,28 @@ function renderTelegramStatus(status) {
 }
 
 async function loadTelegram() {
+  const generation = sessionGeneration;
   const statusNode = byId("telegramStatus");
   statusNode.textContent = "Проверяем состояние…";
   statusNode.className = "muted";
   try {
     const status = await api("/api/v1/telegram/status");
+    if (generation !== sessionGeneration) return;
     renderTelegramStatus(status);
   } catch (error) {
+    if (generation !== sessionGeneration) return;
     statusNode.textContent = error.message;
     statusNode.className = "form-message error";
   }
 }
 
 async function loadNotifications() {
+  const generation = sessionGeneration;
   const list = byId("notificationList");
   list.replaceChildren();
   try {
     const notifications = await api("/api/v1/notifications");
+    if (generation !== sessionGeneration) return;
     if (!notifications.length) {
       list.append(element("p", "muted", "Уведомлений пока нет."));
       return;
@@ -1390,8 +1513,8 @@ async function loadNotifications() {
     notifications.forEach((notification) => {
       const card = element("article", `timeline-card${notification.read_at ? " completed" : ""}`);
       card.append(
-        element("strong", "", notification.title),
-        element("p", "", notification.body),
+        userElement("strong", "", notification.title),
+        userElement("p", "", notification.body),
         element("time", "muted", new Date(notification.event_at).toLocaleString(uiLocale())),
       );
       if (!notification.read_at) {
@@ -1406,6 +1529,7 @@ async function loadNotifications() {
       list.append(card);
     });
   } catch (error) {
+    if (generation !== sessionGeneration) return;
     list.append(element("p", "form-message error", error.message));
   }
 }
@@ -1454,8 +1578,9 @@ function reminderKindLabel(kind) {
   }[kind] || kind);
 }
 
-async function loadWeather() {
-  if (!state.selectedPlant) return;
+async function loadWeather(plantId = state.selectedPlant?.id, generation = plantGeneration) {
+  const plant = state.selectedPlant;
+  if (!plant || plant.id !== plantId) return;
   const status = byId("weatherStatus");
   const dailyList = byId("weatherDaily");
   const warningList = byId("weatherWarnings");
@@ -1464,10 +1589,11 @@ async function loadWeather() {
   dailyList.replaceChildren();
   warningList.replaceChildren();
   try {
-    const forecast = await api(`/api/v1/gardens/${state.selectedPlant.garden_id}/weather`);
+    const forecast = await api(`/api/v1/gardens/${plant.garden_id}/weather`);
+    if (!isCurrentPlant(plantId, generation)) return;
     status.replaceChildren();
-    status.append(document.createTextNode(`${forecast.location}${forecast.country_code ? `, ${forecast.country_code}` : ""} · `));
-    const source = element("a", "", forecast.provider);
+    status.append(userElement("span", "", `${forecast.location}${forecast.country_code ? `, ${forecast.country_code}` : ""} · `));
+    const source = userElement("a", "", forecast.provider);
     source.href = forecast.source_url;
     source.target = "_blank";
     source.rel = "noreferrer noopener";
@@ -1495,17 +1621,19 @@ async function loadWeather() {
       dailyList.append(card);
     });
   } catch (error) {
+    if (!isCurrentPlant(plantId, generation)) return;
     status.textContent = error.message;
     status.className = "form-message error";
   }
 }
 
-async function loadCareEvents() {
-  if (!state.selectedPlant) return;
+async function loadCareEvents(plantId = state.selectedPlant?.id, generation = plantGeneration) {
+  if (!state.selectedPlant || state.selectedPlant.id !== plantId) return;
+  const list = byId("careEventList");
+  list.replaceChildren();
   try {
-    const events = await api(`/api/v1/plants/${state.selectedPlant.id}/care-events`);
-    const list = byId("careEventList");
-    list.replaceChildren();
+    const events = await api(`/api/v1/plants/${plantId}/care-events`);
+    if (!isCurrentPlant(plantId, generation)) return;
     if (!events.length) {
       list.append(element("p", "muted", "Записей ухода пока нет."));
       return;
@@ -1519,8 +1647,11 @@ async function loadCareEvents() {
       );
       const details = element("div");
       const measurement = careEvent.amount ? `${careEvent.amount}${careEvent.unit ? ` ${careEvent.unit}` : ""}` : null;
-      details.append(element("div", "", [measurement, careEvent.product].filter(Boolean).join(" · ") || "Без дополнительных данных"));
-      if (careEvent.notes) details.append(element("div", "care-meta", careEvent.notes));
+      const description = [measurement, careEvent.product].filter(Boolean).join(" · ");
+      details.append(description
+        ? userElement("div", "", description)
+        : element("div", "", "Без дополнительных данных"));
+      if (careEvent.notes) details.append(userElement("div", "care-meta", careEvent.notes));
       const remove = element("button", "care-delete", "Удалить");
       remove.type = "button";
       remove.addEventListener("click", async () => {
@@ -1536,15 +1667,18 @@ async function loadCareEvents() {
       item.append(heading, details, remove);
       list.append(item);
     });
-  } catch (error) { showToast(error.message); }
+  } catch (error) {
+    if (isCurrentPlant(plantId, generation)) showToast(error.message);
+  }
 }
 
-async function loadReminders() {
-  if (!state.selectedPlant) return;
+async function loadReminders(plantId = state.selectedPlant?.id, generation = plantGeneration) {
+  if (!state.selectedPlant || state.selectedPlant.id !== plantId) return;
+  const list = byId("reminderList");
+  list.replaceChildren();
   try {
-    const reminders = await api(`/api/v1/plants/${state.selectedPlant.id}/reminders`);
-    const list = byId("reminderList");
-    list.replaceChildren();
+    const reminders = await api(`/api/v1/plants/${plantId}/reminders`);
+    if (!isCurrentPlant(plantId, generation)) return;
     if (!reminders.length) {
       list.append(element("p", "muted", "Активных напоминаний пока нет."));
       return;
@@ -1568,15 +1702,24 @@ async function loadReminders() {
         }
       });
       const details = element("div");
-      details.append(
-        element("strong", "", reminder.title),
-        element("div", "care-meta", `${reminderKindLabel(reminder.kind)} · ${new Date(reminder.due_at).toLocaleString(uiLocale())}`),
+      const due = element("div", "care-meta");
+      due.append(
+        element("span", "", reminderKindLabel(reminder.kind)),
+        document.createTextNode(` · ${new Date(reminder.due_at).toLocaleString(uiLocale())}`),
       );
+      details.append(userElement("strong", "", reminder.title), due);
       if (reminder.recurrence) {
-        const recurrenceLabel = { daily: "ежедневно", weekly: "еженедельно", monthly: "ежемесячно" }[reminder.recurrence];
-        details.append(element("div", "care-meta", `${recurrenceLabel} · ${reminder.preferred_channel} · ${reminder.timezone}`));
+        const recurrenceLabel = { daily: "ежедневно", weekly: "еженедельно", monthly: "ежемесячно" }[reminder.recurrence] || reminder.recurrence;
+        const recurrence = element("div", "care-meta");
+        recurrence.append(
+          element("span", "", recurrenceLabel),
+          document.createTextNode(" · "),
+          element("span", "", { web: "В приложении", telegram: "Telegram", both: "Приложение и Telegram" }[reminder.preferred_channel] || reminder.preferred_channel),
+          userElement("span", "", ` · ${reminder.timezone}`),
+        );
+        details.append(recurrence);
       }
-      if (reminder.notes) details.append(element("div", "care-meta", reminder.notes));
+      if (reminder.notes) details.append(userElement("div", "care-meta", reminder.notes));
       const snooze = element("button", "button ghost small-action", "Отложить на час");
       snooze.type = "button";
       snooze.addEventListener("click", async () => {
@@ -1617,7 +1760,9 @@ async function loadReminders() {
       item.append(check, details, actions);
       list.append(item);
     });
-  } catch (error) { showToast(error.message); }
+  } catch (error) {
+    if (isCurrentPlant(plantId, generation)) showToast(error.message);
+  }
 }
 
 function renderPhotoSelection(files) {
@@ -1645,7 +1790,8 @@ function addList(parent, title, items) {
   parent.append(list);
 }
 
-async function renderResult(diagnosis) {
+async function renderResult(diagnosis, generation = plantGeneration) {
+  if (generation !== plantGeneration) return;
   const panel = byId("resultPanel");
   panel.replaceChildren();
   if (diagnosis.ai_degraded) {
@@ -1702,13 +1848,15 @@ async function renderResult(diagnosis) {
     panel.append(sourceTitle, list);
   }
 
-  await appendProducts(panel, diagnosis.id);
-  await appendQuestions(panel, diagnosis);
+  await appendProducts(panel, diagnosis.id, generation);
+  if (generation !== plantGeneration) return;
+  await appendQuestions(panel, diagnosis, generation);
+  if (generation !== plantGeneration) return;
   appendReanalyze(panel, diagnosis.id);
   appendFeedback(panel, diagnosis.id);
 }
 
-async function appendProducts(panel, diagnosisId) {
+async function appendProducts(panel, diagnosisId, generation = plantGeneration) {
   if (!state.partnerCommerceEnabled) return;
   let products;
   try {
@@ -1716,7 +1864,7 @@ async function appendProducts(panel, diagnosisId) {
   } catch (_) {
     return;
   }
-  if (!products.length) return;
+  if (generation !== plantGeneration || !products.length) return;
   const section = element("section", "product-section");
   section.append(
     element("span", "commercial-label", "Реклама · предложения партнёров"),
@@ -1730,17 +1878,18 @@ async function appendProducts(panel, diagnosisId) {
       const image = element("img", "product-image");
       image.src = product.image_url;
       image.alt = product.name;
+      image.translate = false;
       image.loading = "lazy";
       image.referrerPolicy = "no-referrer";
       card.append(image);
     }
     card.append(
       element("span", "commercial-label", product.commercial_label),
-      element("strong", "", product.name),
-      element("div", "care-meta", product.partner_name),
+      userElement("strong", "", product.name),
+      userElement("div", "care-meta", product.partner_name),
     );
     if (product.price_cents !== null) card.append(element("strong", "product-price", formatProductPrice(product)));
-    if (product.description) card.append(element("p", "", product.description));
+    if (product.description) card.append(userElement("p", "", product.description));
     const visit = element("button", "button ghost", "Перейти к партнёру");
     visit.type = "button";
     visit.addEventListener("click", async () => {
@@ -1768,15 +1917,19 @@ function appendReanalyze(panel, diagnosisId) {
   const button = element("button", "button ghost", "Повторить анализ");
   button.type = "button";
   button.addEventListener("click", async () => {
+    const generation = plantGeneration;
     button.disabled = true;
     button.textContent = "Анализируем…";
     try {
       const job = await api(`/api/v1/diagnoses/${diagnosisId}/reanalyze`, { method: "POST" });
-      const updated = await waitForDiagnosisJob(job, button);
-      await renderResult(updated);
+      const updated = await waitForDiagnosisJob(job, button, generation);
+      if (!updated) return;
+      await renderResult(updated, generation);
+      if (generation !== plantGeneration) return;
       await loadHistory();
-      showToast("Создана новая версия анализа");
+      if (generation === plantGeneration) showToast("Создана новая версия анализа");
     } catch (error) {
+      if (generation !== plantGeneration) return;
       showToast(`${error.message}${error.requestId ? ` · ${error.requestId}` : ""}`);
       button.disabled = false;
       button.textContent = "Повторить анализ";
@@ -1786,9 +1939,9 @@ function appendReanalyze(panel, diagnosisId) {
   panel.append(actions);
 }
 
-async function appendQuestions(panel, diagnosis) {
+async function appendQuestions(panel, diagnosis, generation = plantGeneration) {
   const questions = await api(`/api/v1/diagnoses/${diagnosis.id}/questions`);
-  if (!questions.length) return;
+  if (generation !== plantGeneration || !questions.length) return;
   const form = element("form", "compact-form");
   form.append(element("h3", "", "Уточняющие вопросы"));
   questions.forEach((question) => {
@@ -1810,10 +1963,14 @@ async function appendQuestions(panel, diagnosis) {
     try {
       const answers = [...form.querySelectorAll("textarea")].map((input) => ({ question_id: Number(input.dataset.questionId), answer: input.value }));
       const job = await api(`/api/v1/diagnoses/${diagnosis.id}/answers`, { method: "POST", body: JSON.stringify({ answers }) });
-      const updated = await waitForDiagnosisJob(job, submit);
-      await renderResult(updated);
+      const updated = await waitForDiagnosisJob(job, submit, generation);
+      if (!updated) return;
+      await renderResult(updated, generation);
+      if (generation !== plantGeneration) return;
       await loadHistory();
-    } catch (error) { showToast(error.message); }
+    } catch (error) {
+      if (generation === plantGeneration) showToast(error.message);
+    }
     finally { submit.disabled = false; }
   });
   panel.append(form);
@@ -1851,20 +2008,23 @@ function appendFeedback(panel, diagnosisId) {
   panel.append(form);
 }
 
-async function photoBlobUrl(photoId) {
+async function photoBlobUrl(photoId, plantId, generation) {
   const response = await fetch(`/api/v1/photos/${photoId}`, { headers: { Authorization: `Bearer ${state.token}` } });
-  if (!response.ok) return null;
-  const url = URL.createObjectURL(await response.blob());
+  if (!response.ok || !isCurrentPlant(plantId, generation)) return null;
+  const blob = await response.blob();
+  if (!isCurrentPlant(plantId, generation)) return null;
+  const url = URL.createObjectURL(blob);
   state.objectUrls.push(url);
   return url;
 }
 
-async function loadHistory() {
-  if (!state.selectedPlant) return;
+async function loadHistory(plantId = state.selectedPlant?.id, generation = plantGeneration) {
+  if (!state.selectedPlant || state.selectedPlant.id !== plantId) return;
+  const list = byId("historyList");
+  list.replaceChildren();
   try {
-    const history = await api(`/api/v1/plants/${state.selectedPlant.id}/history`);
-    const list = byId("historyList");
-    list.replaceChildren();
+    const history = await api(`/api/v1/plants/${plantId}/history`);
+    if (!isCurrentPlant(plantId, generation)) return;
     if (!history.diagnoses.length) {
       list.append(element("p", "muted", "Диагностик пока нет."));
       return;
@@ -1875,26 +2035,29 @@ async function loadHistory() {
       item.append(element("time", "history-date", date.toLocaleDateString(uiLocale(), { day: "2-digit", month: "short", year: "numeric" })));
       const content = element("div");
       content.append(element("strong", "", diagnosis.result.input_status === "valid" ? "Предварительная диагностика" : "Анализ не выполнен"));
-      content.append(element("p", "muted", diagnosis.symptoms));
+      content.append(userElement("p", "muted", diagnosis.symptoms));
       const photos = element("div", "photo-preview");
       for (const photoId of diagnosis.photo_ids) {
-        const url = await photoBlobUrl(photoId);
+        const url = await photoBlobUrl(photoId, plantId, generation);
+        if (!isCurrentPlant(plantId, generation)) return;
         if (url) { const image = element("img"); image.src = url; image.alt = "Фотография растения"; photos.append(image); }
       }
       if (photos.childElementCount) content.append(photos);
       history.answers.filter((answer) => answer.diagnosis_id === diagnosis.id).forEach((answer) => {
         const block = element("div", "history-answer");
-        block.append(element("strong", "", answer.question), element("div", "", answer.answer));
+        block.append(element("strong", "", answer.question), userElement("div", "", answer.answer));
         content.append(block);
       });
       const open = element("button", "button ghost", "Открыть результат");
       open.type = "button";
-      open.addEventListener("click", () => renderResult(diagnosis));
+      open.addEventListener("click", () => renderResult(diagnosis, generation));
       content.append(open);
       item.append(content);
       list.append(item);
     }
-  } catch (error) { showToast(error.message); }
+  } catch (error) {
+    if (isCurrentPlant(plantId, generation)) showToast(error.message);
+  }
 }
 
 byId("loginTab").addEventListener("click", () => switchAuth("login"));
@@ -1933,9 +2096,13 @@ byId("showPasswordReset").addEventListener("click", () => {
   byId("loginForm").classList.add("hidden");
   document.querySelector(".segmented").classList.add("hidden");
   byId("passwordResetRequestForm").classList.remove("hidden");
+  byId("passwordResetRequestForm").elements.email.focus();
   authError.classList.add("hidden");
 });
-document.querySelectorAll(".auth-back").forEach((button) => button.addEventListener("click", () => switchAuth("login")));
+document.querySelectorAll(".auth-back").forEach((button) => button.addEventListener("click", () => {
+  switchAuth("login");
+  byId("loginForm").elements.email.focus();
+}));
 byId("passwordResetRequestForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
@@ -1966,17 +2133,25 @@ byId("passwordResetConfirmForm").addEventListener("submit", async (event) => {
   }
 });
 byId("languageSelect").value = window.I18N?.getLanguage() || "ru";
+window.addEventListener("ai-garden-language", (event) => {
+  byId("languageSelect").value = event.detail;
+});
 byId("languageSelect").addEventListener("change", async (event) => {
   const language = event.target.value;
+  const generation = sessionGeneration;
   window.I18N?.setLanguage(language);
   if (!state.token) return;
   try {
-    state.profile = await api("/api/v1/users/me", {
+    const profile = await api("/api/v1/users/me", {
       method: "PATCH",
       body: JSON.stringify({ language }),
     });
+    if (generation !== sessionGeneration) return;
+    state.profile = profile;
     showToast(t("Язык сохранён"));
-  } catch (error) { showToast(error.message); }
+  } catch (error) {
+    if (generation === sessionGeneration) showToast(error.message);
+  }
 });
 byId("logoutButton").addEventListener("click", async () => {
   try {
@@ -1989,11 +2164,16 @@ byId("adminButton").addEventListener("click", showAdminView);
 byId("refreshAdmin").addEventListener("click", loadAdmin);
 byId("qualityFilterForm").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const generation = sessionGeneration;
   const button = event.currentTarget.querySelector("button[type='submit']");
   button.disabled = true;
-  try { renderDiagnosisQuality(await api(diagnosisQualityPath())); }
-  catch (error) { showToast(error.message); }
-  finally { button.disabled = false; }
+  try {
+    const report = await api(diagnosisQualityPath());
+    if (generation !== sessionGeneration) return;
+    renderDiagnosisQuality(report);
+  } catch (error) {
+    if (generation === sessionGeneration) showToast(error.message);
+  } finally { button.disabled = false; }
 });
 byId("partnerButton").addEventListener("click", showPartnerView);
 byId("refreshPartner").addEventListener("click", loadPartner);
@@ -2002,10 +2182,12 @@ byId("refreshBilling").addEventListener("click", loadBilling);
 byId("telegramButton").addEventListener("click", showTelegramView);
 byId("refreshTelegram").addEventListener("click", loadTelegram);
 byId("createTelegramLink").addEventListener("click", async () => {
+  const generation = sessionGeneration;
   const button = byId("createTelegramLink");
   button.disabled = true;
   try {
     const link = await api("/api/v1/telegram/link", { method: "POST" });
+    if (generation !== sessionGeneration) return;
     const result = byId("telegramLinkResult");
     result.replaceChildren(
       element("span", "muted", `${t("Одноразовый код до")} ${new Date(link.expires_at).toLocaleTimeString(uiLocale())}`),
@@ -2018,20 +2200,25 @@ byId("createTelegramLink").addEventListener("click", async () => {
       open.rel = "noopener noreferrer";
       result.append(open);
     }
-  } catch (error) { showToast(error.message); }
+  } catch (error) {
+    if (generation === sessionGeneration) showToast(error.message);
+  }
   finally { button.disabled = false; }
 });
 byId("unlinkTelegram").addEventListener("click", async () => {
   if (!window.confirm("Отключить Telegram от аккаунта AI Garden?")) return;
+  const generation = sessionGeneration;
   const button = byId("unlinkTelegram");
   button.disabled = true;
   try {
     await api("/api/v1/telegram/link", { method: "DELETE" });
+    if (generation !== sessionGeneration) return;
     byId("telegramLinkResult").replaceChildren();
     await loadTelegram();
-    showToast("Telegram отключён");
-  } catch (error) { showToast(error.message); }
-  finally { button.disabled = false; }
+    if (generation === sessionGeneration) showToast("Telegram отключён");
+  } catch (error) {
+    if (generation === sessionGeneration) showToast(error.message);
+  } finally { button.disabled = false; }
 });
 byId("manageBilling").addEventListener("click", async () => {
   const button = byId("manageBilling");
@@ -2381,6 +2568,7 @@ byId("deletePlant").addEventListener("click", async () => {
 byId("gardenForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
+  const generation = sessionGeneration;
   try {
     const values = formJson(form);
     const editing = state.editingGardenId;
@@ -2389,6 +2577,7 @@ byId("gardenForm").addEventListener("submit", async (event) => {
       method: editing ? "PATCH" : "POST",
       body: JSON.stringify({ ...values, location: values.location || null }),
     });
+    if (generation !== sessionGeneration) return;
     if (editing) {
       state.gardens = state.gardens.map((item) => item.id === garden.id ? garden : item);
     } else {
@@ -2405,11 +2594,14 @@ byId("gardenForm").addEventListener("submit", async (event) => {
       byId("plantForm").elements.name.focus();
     }
     if (state.selectedPlant?.garden_id === garden.id) await loadWeather();
-  } catch (error) { showToast(error.message); }
+  } catch (error) {
+    if (generation === sessionGeneration) showToast(error.message);
+  }
 });
 byId("plantForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
+  const generation = sessionGeneration;
   try {
     const values = formJson(form);
     const editing = state.editingPlantId;
@@ -2426,6 +2618,7 @@ byId("plantForm").addEventListener("submit", async (event) => {
       method: editing ? "PATCH" : "POST",
       body: JSON.stringify(payload),
     });
+    if (generation !== sessionGeneration) return;
     if (editing) {
       state.plants = state.plants.map((item) => item.id === plant.id ? plant : item);
     } else {
@@ -2435,7 +2628,9 @@ byId("plantForm").addEventListener("submit", async (event) => {
     form.reset();
     form.classList.add("hidden");
     await selectPlant(plant);
-  } catch (error) { showToast(error.message); }
+  } catch (error) {
+    if (generation === sessionGeneration) showToast(error.message);
+  }
 });
 byId("photoInput").addEventListener("change", (event) => renderPhotoSelection(event.target.files));
 byId("refreshHistory").addEventListener("click", () => Promise.all([loadHistory(), loadCareEvents(), loadReminders()]));
@@ -2499,32 +2694,39 @@ byId("diagnosisForm").addEventListener("submit", async (event) => {
   const button = byId("diagnoseButton");
   const message = byId("diagnosisMessage");
   const files = byId("photoInput").files;
-  if (!state.selectedPlant || files.length < 1 || files.length > 5) {
+  const plant = state.selectedPlant;
+  if (!plant || files.length < 1 || files.length > 5) {
     showToast("Выберите от 1 до 5 фотографий");
     return;
   }
+  const generation = plantGeneration;
+  const values = formJson(form);
   button.disabled = true;
   message.textContent = "Проверяем фотографии и выполняем анализ…";
   message.className = "form-message";
   try {
     const uploadBody = new FormData();
     [...files].forEach((file) => uploadBody.append("files", file));
-    const photos = await api(`/api/v1/plants/${state.selectedPlant.id}/photos`, { method: "POST", body: uploadBody });
-    const values = formJson(form);
+    const photos = await api(`/api/v1/plants/${plant.id}/photos`, { method: "POST", body: uploadBody });
+    if (!isCurrentPlant(plant.id, generation)) return;
     const job = await api("/api/v1/diagnoses/async", {
       method: "POST",
       body: JSON.stringify({
-        plant_id: state.selectedPlant.id,
+        plant_id: plant.id,
         symptoms: values.symptoms,
         damaged_part: values.damaged_part,
         photo_ids: photos.map((photo) => photo.id),
       }),
     });
-    const diagnosis = await waitForDiagnosisJob(job, message);
-    await renderResult(diagnosis);
-    await loadHistory();
+    const diagnosis = await waitForDiagnosisJob(job, message, generation);
+    if (!diagnosis) return;
+    await renderResult(diagnosis, generation);
+    if (!isCurrentPlant(plant.id, generation)) return;
+    await loadHistory(plant.id, generation);
+    if (!isCurrentPlant(plant.id, generation)) return;
     message.textContent = diagnosis.result.input_status === "valid" ? "Анализ завершён" : "Нужны более подходящие данные";
   } catch (error) {
+    if (!isCurrentPlant(plant.id, generation)) return;
     message.textContent = `${error.message}${error.requestId ? ` · ${error.requestId}` : ""}`;
     message.className = "form-message error";
   } finally { button.disabled = false; }
@@ -2563,8 +2765,17 @@ async function boot() {
     byId("registerForm").classList.add("hidden");
     document.querySelector(".segmented").classList.add("hidden");
     byId("passwordResetConfirmForm").classList.remove("hidden");
+    byId("passwordResetConfirmForm").elements.new_password.focus();
   }
   if (state.token) await enterApplication();
+  else if (document.cookie.split("; ").includes("ai_garden_session=1")) {
+    try {
+      await refreshAccessToken();
+      await enterApplication();
+    } catch (_) {
+      document.cookie = "ai_garden_session=; Max-Age=0; Path=/; SameSite=Lax";
+    }
+  }
 }
 
 boot();

@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.database import SessionLocal
-from app.models import TelegramAccount, TelegramLinkToken, TelegramUpdate
+from app.models import TelegramAccount, TelegramLinkToken, TelegramUpdate, User
 from app.services import telegram_service
 from app.services.telegram_service import TelegramServiceError
 
@@ -137,6 +137,82 @@ def test_unsent_webhook_response_is_retried_without_reprocessing(client, monkeyp
     with SessionLocal() as db:
         assert db.scalar(select(TelegramUpdate).where(TelegramUpdate.update_id == 20)).sent is True
         assert db.query(TelegramAccount).count() == 1
+
+def test_blocked_user_cannot_link_telegram(client, monkeypatch):
+    import app.telegram as telegram_module
+
+    configure_telegram(monkeypatch)
+    monkeypatch.setattr(telegram_module, "send_message", lambda chat_id, text: None)
+    headers = register(client, "blocked-link@example.com")
+    code = client.post("/api/v1/telegram/link", headers=headers).json()["code"]
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "blocked-link@example.com"))
+        user.is_blocked = True
+        db.commit()
+
+    assert webhook(client, 30, f"/start {code}").status_code == 200
+    with SessionLocal() as db:
+        assert db.query(TelegramAccount).count() == 0
+
+
+def test_blocked_linked_user_cannot_read_plants_or_retry_response(client, monkeypatch):
+    import app.telegram as telegram_module
+
+    configure_telegram(monkeypatch)
+    monkeypatch.setattr(telegram_module, "send_message", lambda chat_id, text: None)
+    headers = register(client, "blocked-commands@example.com")
+    garden = client.post("/api/v1/gardens", headers=headers, json={"name": "Private garden"}).json()
+    client.post("/api/v1/plants", headers=headers, json={
+        "garden_id": garden["id"], "name": "PRIVATE_PLANT", "growing_place": "open_ground",
+    })
+    code = client.post("/api/v1/telegram/link", headers=headers).json()["code"]
+    assert webhook(client, 31, f"/start {code}").status_code == 200
+
+    def failing_send(chat_id, text):
+        raise TelegramServiceError("unavailable")
+
+    monkeypatch.setattr(telegram_module, "send_message", failing_send)
+    assert webhook(client, 32, "/plants").status_code == 503
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.email == "blocked-commands@example.com"))
+        user.is_blocked = True
+        db.commit()
+    sent = []
+    monkeypatch.setattr(telegram_module, "send_message", lambda chat_id, text: sent.append(text))
+
+    assert webhook(client, 33, "/plants").status_code == 200
+    assert "PRIVATE_PLANT" not in sent[-1]
+    assert webhook(client, 32, "/plants").status_code == 200
+    assert all("PRIVATE_PLANT" not in text for text in sent[1:])
+
+
+def test_telegram_export_excludes_updates_from_previous_chat_owner(client, monkeypatch):
+    import app.telegram as telegram_module
+
+    configure_telegram(monkeypatch)
+    monkeypatch.setattr(telegram_module, "send_message", lambda chat_id, text: None)
+    first_headers = register(client, "first-chat-owner@example.com")
+    garden = client.post("/api/v1/gardens", headers=first_headers, json={"name": "First garden"}).json()
+    client.post("/api/v1/plants", headers=first_headers, json={
+        "garden_id": garden["id"], "name": "FIRST_OWNER_SECRET", "growing_place": "open_ground",
+    })
+    first_code = client.post("/api/v1/telegram/link", headers=first_headers).json()["code"]
+    assert webhook(client, 40, f"/start {first_code}").status_code == 200
+    assert webhook(client, 41, "/plants").status_code == 200
+    assert client.delete("/api/v1/telegram/link", headers=first_headers).status_code == 204
+
+    second_headers = register(client, "second-chat-owner@example.com")
+    second_code = client.post("/api/v1/telegram/link", headers=second_headers).json()["code"]
+    assert webhook(client, 42, f"/start {second_code}").status_code == 200
+    exported = client.get("/api/v1/users/me/export", headers=second_headers)
+
+    assert exported.status_code == 200
+    assert exported.json()["telegram_updates"]
+    assert all(
+        "FIRST_OWNER_SECRET" not in (item.get("response_text") or "")
+        for item in exported.json()["telegram_updates"]
+    )
+
 
 def test_today_window_ends_at_local_midnight_on_dst_switch(client, monkeypatch):
     """29 марта 2026 в Europe/Riga сутки длятся 23 часа: шаг в 24 часа

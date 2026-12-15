@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -11,8 +11,12 @@ from app.models import (
     BillingEvent,
     DiagnosisJob,
     Garden,
+    Partner,
     Plant,
     PlantPhoto,
+    Product,
+    ProductRecommendationRule,
+    RegulatedProductRegistration,
     StorageDeletionOutbox,
     TelegramLinkToken,
     TelegramUpdate,
@@ -20,6 +24,7 @@ from app.models import (
     UserNotification,
 )
 from app.services.maintenance_service import cleanup_expired_records, recover_stale_diagnosis_jobs
+from app.services.product_registry_service import revalidate_registry_rules
 
 
 def test_cleanup_removes_only_expired_operational_records():
@@ -148,6 +153,51 @@ def test_cleanup_removes_only_expired_operational_records():
         assert db.scalar(select(func.count()).select_from(StorageDeletionOutbox)) == 1
 
 
+def test_future_registration_invalidates_existing_recommendation_rule():
+    now = datetime(2026, 7, 15, 12, tzinfo=UTC)
+    with SessionLocal() as db:
+        partner = Partner(name="Future registry partner", website_url="https://future.example.com")
+        db.add(partner)
+        db.flush()
+        product = Product(
+            partner_id=partner.id,
+            name="Future protection product",
+            category="protection",
+            product_url="https://future.example.com/product",
+        )
+        db.add(product)
+        db.flush()
+        registration = RegulatedProductRegistration(
+            source_name="manual_verified",
+            jurisdiction="LV",
+            registration_number="FUTURE-001",
+            product_name=product.name,
+            status="active",
+            valid_from=date(2099, 1, 1),
+            source_url="https://future.example.com/registry",
+            source_version="future",
+            record_checksum="future-checksum",
+            last_synced_at=now,
+        )
+        db.add(registration)
+        db.flush()
+        rule = ProductRecommendationRule(
+            product_id=product.id,
+            registry_entry_id=registration.id,
+            crop_name="*",
+            problem_name="*",
+            safe_action="Use only according to the approved label",
+            region_code="LV",
+            expert_verified=True,
+        )
+        db.add(rule)
+        db.commit()
+
+        assert revalidate_registry_rules(db, today=date(2026, 7, 15)) == 1
+        assert rule.active is False
+        assert rule.expert_verified is False
+
+
 def test_recovery_reserves_expired_and_orphaned_jobs_and_fails_exhausted_attempts():
     now = datetime(2026, 7, 15, 12, tzinfo=UTC)
     old = now - timedelta(hours=1)
@@ -182,12 +232,17 @@ def test_recovery_reserves_expired_and_orphaned_jobs_and_fails_exhausted_attempt
                 id="30000000-0000-0000-0000-000000000004", user_id=user.id, plant_id=plant.id,
                 status="queued", operation="create", payload={}, attempts=0, created_at=old,
             ),
+            DiagnosisJob(
+                id="30000000-0000-0000-0000-000000000005", user_id=user.id, plant_id=plant.id,
+                status="queued", operation="create", payload={}, attempts=0, created_at=old,
+                celery_task_id="lost-celery-message",
+            ),
         ]
         db.add_all(jobs)
         db.commit()
 
         result = recover_stale_diagnosis_jobs(db, now=now)
-        assert set(result["task_ids"]) == {jobs[0].id, jobs[3].id}
+        assert set(result["task_ids"]) == {jobs[0].id, jobs[3].id, jobs[4].id}
         assert result["failed"] == [jobs[1].id]
         db.expire_all()
         assert db.get(DiagnosisJob, jobs[0].id).status == "queued"
@@ -197,6 +252,49 @@ def test_recovery_reserves_expired_and_orphaned_jobs_and_fails_exhausted_attempt
         assert db.get(DiagnosisJob, jobs[1].id).error_type == "lease_expired"
         assert db.get(DiagnosisJob, jobs[2].id).status == "running"
         assert db.get(DiagnosisJob, jobs[3].id).celery_task_id == result["task_ids"][jobs[3].id]
+
+
+def test_cleanup_preserves_photos_referenced_by_active_jobs():
+    now = datetime(2026, 7, 15, 12, tzinfo=UTC)
+    old = now - timedelta(days=2)
+    with SessionLocal() as db:
+        user = User(email="active-photo@example.com", name="Active", password_hash="unused")
+        db.add(user)
+        db.flush()
+        garden = Garden(user_id=user.id, name="Active garden")
+        db.add(garden)
+        db.flush()
+        plant = Plant(garden_id=garden.id, name="Active plant")
+        db.add(plant)
+        db.flush()
+        active_photo = PlantPhoto(
+            plant_id=plant.id, storage_key="active-job/photo.jpg",
+            content_type="image/jpeg", size_bytes=100, created_at=old,
+        )
+        unused_photo = PlantPhoto(
+            plant_id=plant.id, storage_key="active-job/unused.jpg",
+            content_type="image/jpeg", size_bytes=100, created_at=old,
+        )
+        db.add_all([active_photo, unused_photo])
+        db.flush()
+        db.add(DiagnosisJob(
+            id="30000000-0000-0000-0000-000000000050",
+            user_id=user.id,
+            plant_id=plant.id,
+            status="queued",
+            operation="create",
+            payload={"photo_ids": [active_photo.id]},
+            celery_task_id="queued-task",
+        ))
+        db.commit()
+        active_photo_id = active_photo.id
+        unused_photo_id = unused_photo.id
+
+        counts = cleanup_expired_records(db, now=now)
+
+        assert counts["unattached_photos"] == 1
+        assert db.get(PlantPhoto, active_photo_id) is not None
+        assert db.get(PlantPhoto, unused_photo_id) is None
 
 
 def test_failed_lease_claim_returns_the_job_to_recovery(monkeypatch):

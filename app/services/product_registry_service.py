@@ -18,6 +18,7 @@ def revalidate_registry_rules(db: Session, *, today: date | None = None) -> int:
     today = today or date.today()
     invalid_entries = select(RegulatedProductRegistration.id).where(or_(
         RegulatedProductRegistration.status != "active",
+        RegulatedProductRegistration.valid_from > today,
         RegulatedProductRegistration.valid_until < today,
     ))
     rules = list(db.scalars(select(ProductRecommendationRule).where(

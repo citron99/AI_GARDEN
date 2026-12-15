@@ -44,7 +44,6 @@ def recover_stale_diagnosis_jobs(
             ),
             and_(
                 DiagnosisJob.status == "queued",
-                DiagnosisJob.celery_task_id.is_(None),
                 DiagnosisJob.created_at < orphaned_before,
             ),
         ))
@@ -85,12 +84,22 @@ def cleanup_expired_records(db: Session, *, now: datetime | None = None) -> dict
         "ai_logs": now - timedelta(days=settings.ai_log_retention_days),
         "integration_events": now - timedelta(days=settings.integration_event_retention_days),
     }
+    active_photo_ids = {
+        photo_id
+        for payload in db.scalars(
+            select(DiagnosisJob.payload).where(DiagnosisJob.status.in_(("queued", "running")))
+        )
+        for photo_id in payload.get("photo_ids", [])
+    }
+    photo_filters = [
+        PlantPhoto.created_at < now - timedelta(hours=settings.unattached_photo_retention_hours),
+        ~PlantPhoto.diagnoses.any(),
+    ]
+    if active_photo_ids:
+        photo_filters.append(~PlantPhoto.id.in_(active_photo_ids))
     unattached_photos = list(db.scalars(
         select(PlantPhoto)
-        .where(
-            PlantPhoto.created_at < now - timedelta(hours=settings.unattached_photo_retention_hours),
-            ~PlantPhoto.diagnoses.any(),
-        )
+        .where(*photo_filters)
         .order_by(PlantPhoto.id)
         .limit(500)
     ))
